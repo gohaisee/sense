@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/sense-core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/gohaisee/sense"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
