@@ -1,0 +1,9 @@
+[package]
+name = "sense-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CPU-native three-mode (LOCK / BitPointer / EVICT) memory engine with SIMD bit-scan and 1.58-bit ternary controller."
+
+[dependencies]
