@@ -7,3 +7,11 @@ repository.workspace = true
 description = "CPU-native three-mode (LOCK / BitPointer / EVICT) memory engine with SIMD bit-scan and 1.58-bit ternary controller."
 
 [dependencies]
+
+[[bin]]
+name = "sense-bench"
+path = "src/bin/sense_bench.rs"
+
+[[bin]]
+name = "sense-scale-bench"
+path = "src/bin/sense_scale_bench.rs"
