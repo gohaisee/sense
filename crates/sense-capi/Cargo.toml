@@ -1,0 +1,13 @@
+[package]
+name = "sense-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C ABI bindings for sense-core."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sense-core = { path = "../sense-core" }

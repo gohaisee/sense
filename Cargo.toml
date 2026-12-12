@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sense-core"]
+members = ["crates/sense-core", "crates/sense-capi"]
 resolver = "3"
 
 [workspace.package]
