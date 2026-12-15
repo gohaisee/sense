@@ -1,0 +1,15 @@
+[package]
+name = "sense-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python bindings (sense_core) for the Rust sense-core memory engine."
+
+[lib]
+name = "sense_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+sense-core = { path = "../sense-core" }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }
