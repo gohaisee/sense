@@ -86,4 +86,4 @@ Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `pyt
 
 Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE).
 
-If you integrate `sense` into a proprietary or closed-source networked service without releasing your service under AGPL-3.0, contact `@gohaisee` for a commercial license.
+If you integrate `sense` into a proprietary or closed-source networked service without releasing your service under AGPL-3.0, reach out on Telegram (`@morethanjun`) for a commercial license.
