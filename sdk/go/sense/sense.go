@@ -4,6 +4,7 @@ package sense
 /*
 #cgo CFLAGS: -I${SRCDIR}
 #cgo LDFLAGS: -L${SRCDIR}/../../../target/release -lsense_capi -lm -lpthread -ldl
+#cgo linux LDFLAGS: -Wl,-rpath,${SRCDIR}/../../../target/release
 #include <stdlib.h>
 #include "sense.h"
 */

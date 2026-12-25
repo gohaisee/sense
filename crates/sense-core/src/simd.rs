@@ -318,9 +318,12 @@ mod avx2 {
         let mut i = 0usize;
         let mut total = 0u32;
         while i + 32 <= n {
-            let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-            let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
-            total += popcnt256_avx2(_mm256_xor_si256(va, vb));
+            // SAFETY: `i + 32 <= n <= a.len(), b.len()` and AVX2 is enabled by `target_feature`.
+            unsafe {
+                let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
+                total += popcnt256_avx2(_mm256_xor_si256(va, vb));
+            }
             i += 32;
         }
         while i < n {
@@ -343,15 +346,18 @@ mod avx2 {
         let mut opp = 0u32;
         let mut nnz = 0u32;
         while i + 32 <= n {
-            let kp = _mm256_loadu_si256(k_pos.as_ptr().add(i) as *const __m256i);
-            let kn = _mm256_loadu_si256(k_neg.as_ptr().add(i) as *const __m256i);
-            let qp = _mm256_loadu_si256(q_pos.as_ptr().add(i) as *const __m256i);
-            let qn = _mm256_loadu_si256(q_neg.as_ptr().add(i) as *const __m256i);
-            same += popcnt256_avx2(_mm256_and_si256(kp, qp))
-                + popcnt256_avx2(_mm256_and_si256(kn, qn));
-            opp += popcnt256_avx2(_mm256_and_si256(kp, qn))
-                + popcnt256_avx2(_mm256_and_si256(kn, qp));
-            nnz += popcnt256_avx2(kp) + popcnt256_avx2(kn);
+            // SAFETY: `i + 32 <= n` for all four slices and AVX2 is enabled by `target_feature`.
+            unsafe {
+                let kp = _mm256_loadu_si256(k_pos.as_ptr().add(i) as *const __m256i);
+                let kn = _mm256_loadu_si256(k_neg.as_ptr().add(i) as *const __m256i);
+                let qp = _mm256_loadu_si256(q_pos.as_ptr().add(i) as *const __m256i);
+                let qn = _mm256_loadu_si256(q_neg.as_ptr().add(i) as *const __m256i);
+                same += popcnt256_avx2(_mm256_and_si256(kp, qp))
+                    + popcnt256_avx2(_mm256_and_si256(kn, qn));
+                opp += popcnt256_avx2(_mm256_and_si256(kp, qn))
+                    + popcnt256_avx2(_mm256_and_si256(kn, qp));
+                nnz += popcnt256_avx2(kp) + popcnt256_avx2(kn);
+            }
             i += 32;
         }
         while i < n {
@@ -369,13 +375,21 @@ mod avx2 {
         let mut i = 0usize;
         let mut acc = _mm256_setzero_si256();
         while i + 16 <= n {
-            let va16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a.as_ptr().add(i) as *const __m128i));
-            let vb16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(i) as *const __m128i));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va16, vb16));
+            // SAFETY: `i + 16 <= n <= a.len(), b.len()` and AVX2 is enabled by `target_feature`.
+            unsafe {
+                let va16 =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(a.as_ptr().add(i) as *const __m128i));
+                let vb16 =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(i) as *const __m128i));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va16, vb16));
+            }
             i += 16;
         }
         let mut buf = [0i32; 8];
-        _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc);
+        // SAFETY: `buf` is 32 bytes (8 x i32), valid for unaligned 256-bit store.
+        unsafe {
+            _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc);
+        }
         let mut total: i32 = buf.iter().sum();
         while i < n {
             total += (a[i] as i32) * (b[i] as i32);
