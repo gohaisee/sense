@@ -14,7 +14,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo build --release -p sense-core -p sense-capi -p sense-cli
+      - run: cargo build --release -p sense-core -p sense-capi -p sense-cli -p sense-daemon
       - run: cargo test --release --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
 
@@ -26,8 +26,17 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - run: cargo build --release -p sense-capi
+      - run: cargo build --release -p sense-capi -p sense-daemon
       - run: cd sdk/go/sense && go test -race -v ./...
+
+  ts-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - run: cargo build --release -p sense-daemon
+      - run: cd sdk/ts && bun test
 
   python:
     runs-on: ubuntu-latest
