@@ -61,6 +61,7 @@ type WriteRequest struct {
 	Recoverability   string    `json:"recoverability,omitempty"`
 	Lam              any       `json:"lam,omitempty"`
 	SourceRef        string    `json:"source_ref,omitempty"`
+	Tags             []string  `json:"tags,omitempty"`
 	AutoSupersede    bool      `json:"auto_supersede,omitempty"`
 	SupersedesFactID string    `json:"supersedes_fact_id,omitempty"`
 	KeyVec           []float32 `json:"key_vec,omitempty"`
@@ -79,9 +80,21 @@ type WriteResponse struct {
 	PtrCount             int      `json:"ptr_count"`
 	SupersededFactIDs    []string `json:"superseded_fact_ids"`
 	ContradictionFactIDs []string `json:"contradiction_fact_ids"`
+	Tags                 []string `json:"tags"`
 	Step                 uint64   `json:"step"`
 	WriteUs              float64  `json:"write_us"`
 	EncodeMs             float64  `json:"encode_ms"`
+}
+
+// DeleteResponse mirrors `DELETE /v1/fact` and `POST /v1/delete`.
+type DeleteResponse struct {
+	Namespace   string `json:"namespace"`
+	FactID      string `json:"fact_id"`
+	Deleted     bool   `json:"deleted"`
+	UsedBytes   int    `json:"used_bytes"`
+	BudgetBytes int    `json:"budget_bytes"`
+	LockCount   int    `json:"lock_count"`
+	PtrCount    int    `json:"ptr_count"`
 }
 
 // QueryRequest mirrors `POST /v1/query`.
@@ -99,17 +112,18 @@ type QueryRequest struct {
 
 // HTTPQueryHit represents a resolved LOCK or PTR hit from `/v1/query`.
 type HTTPQueryHit struct {
-	Namespace    string  `json:"namespace"`
-	FactID       string  `json:"fact_id"`
-	Mode         string  `json:"mode"`
-	Text         *string `json:"text"`
-	Score        float64 `json:"score"`
-	Refetched    bool    `json:"refetched"`
-	RefetchCost  float64 `json:"refetch_cost"`
-	SourceRef    string  `json:"source_ref"`
-	ValidFrom    uint64  `json:"valid_from"`
-	ValidTo      uint64  `json:"valid_to"`
-	SupersededBy *string `json:"superseded_by"`
+	Namespace    string   `json:"namespace"`
+	FactID       string   `json:"fact_id"`
+	Mode         string   `json:"mode"`
+	Text         *string  `json:"text"`
+	Score        float64  `json:"score"`
+	Refetched    bool     `json:"refetched"`
+	RefetchCost  float64  `json:"refetch_cost"`
+	SourceRef    string   `json:"source_ref"`
+	ValidFrom    uint64   `json:"valid_from"`
+	ValidTo      uint64   `json:"valid_to"`
+	SupersededBy *string  `json:"superseded_by"`
+	Tags         []string `json:"tags"`
 }
 
 // QueryResponse mirrors the JSON returned by `POST /v1/query`.
@@ -233,6 +247,20 @@ func (c *HTTPClient) Health(ctx context.Context) (*HealthResponse, error) {
 func (c *HTTPClient) Write(ctx context.Context, req WriteRequest) (*WriteResponse, error) {
 	var out WriteResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/write", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Delete removes a fact from a namespace and appends a WAL tombstone.
+func (c *HTTPClient) Delete(ctx context.Context, namespace, factID string) (*DeleteResponse, error) {
+	q := url.Values{}
+	if namespace != "" {
+		q.Set("namespace", namespace)
+	}
+	q.Set("fact_id", factID)
+	var out DeleteResponse
+	if err := c.doJSON(ctx, http.MethodDelete, "/v1/fact?"+q.Encode(), nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -68,7 +68,7 @@ func TestHTTPClientFullLifecycleAuthAndConcurrency(t *testing.T) {
 	if err != nil || health == nil || !health.OK {
 		t.Fatalf("daemon health failed: %v", err)
 	}
-	if health.Version != "1.0.0" || health.Runtime != "pure_rust" || health.TorchLoaded {
+	if health.Version != "1.1.0" || health.Runtime != "pure_rust" || health.TorchLoaded {
 		t.Fatalf("unexpected health payload: %+v", health)
 	}
 
@@ -174,6 +174,43 @@ func TestHTTPClientFullLifecycleAuthAndConcurrency(t *testing.T) {
 	if _, err := cli.Snapshot(ctx, ""); err != nil {
 		t.Fatalf("HTTP snapshot failed: %v", err)
 	}
+	// Verify tags + Delete via HTTPClient
+	wt, err := cli.Write(ctx, WriteRequest{
+		Namespace:      "go_del_ns",
+		FactID:         "del_me",
+		Text:           "Temporary rule about database pooling.",
+		Recoverability: "irreversible",
+		Tags:           []string{"go_tag_77", "ephemeral"},
+		KeyVec:         unitVec(128, 91),
+	})
+	if err != nil || wt.Decision != "LOCK" {
+		t.Fatalf("write tagged fact failed: res=%+v err=%v", wt, err)
+	}
+	qt, err := cli.Query(ctx, QueryRequest{
+		Namespace:     "go_del_ns",
+		Query:         "go_tag_77",
+		QueryVec:      unitVec(128, 92),
+		IncludeGlobal: &incGlob,
+		TopK:          3,
+	})
+	if err != nil || len(qt.Hits) == 0 || qt.Hits[0].FactID != "del_me" {
+		t.Fatalf("tag query failed: res=%+v err=%v", qt, err)
+	}
+	delRes, err := cli.Delete(ctx, "go_del_ns", "del_me")
+	if err != nil || !delRes.Deleted || delRes.UsedBytes >= wt.UsedBytes {
+		t.Fatalf("HTTP delete failed: res=%+v err=%v", delRes, err)
+	}
+	qtAfter, err := cli.Query(ctx, QueryRequest{
+		Namespace:     "go_del_ns",
+		Query:         "go_tag_77",
+		QueryVec:      unitVec(128, 91),
+		IncludeGlobal: &incGlob,
+		TopK:          3,
+	})
+	if err != nil || len(qtAfter.Hits) != 0 {
+		t.Fatalf("expected 0 hits after delete, got res=%+v err=%v", qtAfter, err)
+	}
+
 	nss, err := cli.Namespaces(ctx)
 	if err != nil || nss["count"] == nil {
 		t.Fatalf("HTTP namespaces failed: res=%+v err=%v", nss, err)

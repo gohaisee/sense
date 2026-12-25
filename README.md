@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25616830.svg)](https://doi.org/10.5281/zenodo.25616830)
 
-CPU-native bounded memory engine for AI agents. Single 1.26 MB Pure-Rust binary (`sense`), zero external Cargo dependencies, zero Python in production, and zero GPU requirements.
+CPU-native bounded memory engine for AI agents. Single ~1.4 MB Pure-Rust binary (`sense`), zero external Cargo dependencies, zero Python in production, and zero GPU requirements.
 
 When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB per namespace) and scales from a single local IDE to 10,000 concurrent users on one CPU core.
 
@@ -14,20 +14,21 @@ Every incoming item is scored by a 559-byte 1.58-bit ternary controller (`{-1, 0
 - `POINTERIZE` (L2, compact 1.58-bit ternary bitmask key + external pointer): useful facts that can be re-read from a cheap local file, database, or tool for cost `lambda`. When a namespace exceeds 90% fill, elastic pointer overflow expands the L2 pool up to 50% of budget instead of dropping recoverable facts.
 - `EVICT`: low-value chatter, CI logs, and distractors dropped before polluting the index.
 
-Everything in v1.0.0 runs in pure safe Rust (`#![deny(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()`, zero external search/graph/HTTP/ML Cargo crates, with FFI and SIMD isolated to `simd.rs` and `ort_ffi.rs`):
+Everything runs in pure safe Rust (`#![deny(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()`, zero external search/graph/HTTP/ML Cargo crates, with FFI and SIMD isolated to `simd.rs` and `ort_ffi.rs`):
 
-- **Single binary (`crates/sense-daemon` -> `sense`):** combines `sense daemon` (Unix Socket + HTTP/1.1 REST API with Bearer auth), `sense mcp` (auto-starting stdio MCP server), `sense hook session-start` (< 3 ms), `sense compact` (< 1 ms), and `sense status`.
-- **Two-tier SIMD + sparse BM25 hybrid retrieval (`lexical.rs`):** combines L1 INT8 cosine and L2 SIMD ternary `AND + POPCNT` with an in-memory FNV-1a BM25 index via Reciprocal Rank Fusion (100% Exact-ID Top-1 for error codes, ticket keys, SQL identifiers, and hashes at +2.3 us).
-- **Bi-temporal versioning (`valid_from` / `valid_to` / `as_of` / `SSNP v3`):** supports point-in-time historical queries and opt-in zero-LLM `ChangeGuard` (`auto_supersede`), archiving superseded rules from 192 B `LOCK` into 40 B historical pointers.
+- **Single hardened binary (`crates/sense-daemon` -> `sense`):** combines `sense daemon` (Unix Socket + HTTP/1.1 REST API with Bearer auth, `poll()` idle keep-alive parking bay, isolated Unix-socket worker pool, strict header/body limits, 0.0% idle CPU), `sense mcp` (auto-starting stdio MCP server with 7 tools), `sense hook session-start` (< 3 ms), `sense compact` (< 1 ms), and `sense status`.
+- **Two-tier SIMD + sparse BM25 hybrid retrieval (`lexical.rs`):** combines L1 INT8 cosine and L2 SIMD ternary `AND + POPCNT` with an in-memory FNV-1a BM25 index (including tag indexing) via Reciprocal Rank Fusion (100% Exact-ID Top-1 for error codes, ticket keys, SQL identifiers, and hashes at +2.3 us).
+- **Bi-temporal versioning (`valid_from` / `valid_to` / `as_of` / `SSNP v3/v4`):** supports point-in-time historical queries, opt-in zero-LLM `ChangeGuard` (`auto_supersede`), and explicit deletion (`sense_delete` / `DELETE /v1/fact` + WAL tombstone).
 - **2-Hop CSR micro-graph (`graph.rs`):** IDF-filtered entity-slot associative graph for 2-hop recall (+81.7 pp on multi-hop chains at +0.75 us) with zero degradation on 1-hop queries.
 - **Sub-millisecond context compactor (`compactor.rs`, `sense_compact()`):** applies the same 3-mode recoverability model (`KEEP_VERBATIM` / `POINTERIZE` / `DROP`) + `ChangeGuard` directly to long conversation histories in 0.73 ms p50 ($0 tokens).
-- **Crash-safe WAL + Hot/Cold multi-tenant storage (`wal.rs`, `storage.rs`):** self-contained `SWAL v1` append-only WAL with per-record FNV-1a checksums, O(1) `pread` lookup, automatic torn-tail truncation after `SIGKILL`, and 256-way sharded `SSNP v3` snapshots with a bounded hot-namespace LRU (10,000 namespaces in 125.7 MB RSS and 10 open FDs).
-- **Native Rust ONNX & BYO-vector modes (`tokenizer.rs`, `ort_ffi.rs`, `encoder.rs`, `sproj.rs`):** Pure-Rust SentencePiece Unigram Viterbi + Darts normalizer + read-only `mmap` quantized word embeddings (`word_emb_u8.bin`) + dynamic `dlopen` ORT C-API v17 (`cos = 1.000000` parity with Python), or `--encoder-mode byo` (3.42 MB RSS, 61 us HTTP p50) when callers supply their own vectors.
+- **Crash-safe WAL + Hot/Cold multi-tenant storage (`wal.rs`, `storage.rs`):** self-contained `SWAL v1` append-only WAL with per-record FNV-1a checksums, `OP_JOURNAL_WRITE` journaling + idempotent replay for 100% `SIGKILL` durability on irreversible writes, background auto-compaction, TOCTOU-safe eviction rescue (`dir.evicting`), and 256-way sharded `SSNP` snapshots (10,000 namespaces in 87.6 MB RSS and 17,452 QPS).
+- **Opt-in online 1.58-bit self-adaptation (`online.rs`, `--online-adapt`):** closed-loop Ghost-Counterfactual Straight-Through Estimator (STE) that updates the 559-byte ternary weights directly on CPU in 3.17 us/step (0 GPU, 0 LLM, bit-exact zero leakage). Off by default so stationary batch workloads pay 0 extra RAM and 0.00% regression; enable with `--online-adapt` for streaming regime-shift, domain-shift, or noisy-burst workloads.
+- **Native Rust ONNX & BYO-vector modes (`tokenizer.rs`, `ort_ffi.rs`, `encoder.rs`, `sproj.rs`):** Pure-Rust SentencePiece Unigram Viterbi + Darts normalizer + read-only `mmap` quantized word embeddings (`word_emb_u8.bin`) + dynamic `dlopen` ORT C-API v17 (`cos = 1.000000` parity with Python), or `--encoder-mode byo` (2.64 MB RSS) when callers supply their own vectors.
 
 ## Repository layout
 
-- `crates/sense-core`: safe Rust engine (`engine.rs`, `lexical.rs`, `graph.rs`, `compactor.rs`, `features.rs`, `wal.rs`, `storage.rs`, `sproj.rs`, `codec.rs`, `controller.rs`, `sbit.rs`), isolated ARM64 NEON / x86_64 AVX2 kernels (`simd.rs`), and native benchmarks.
-- `crates/sense-daemon`: unified zero-dependency Rust binary (`sense`: `daemon`, `mcp`, `hook session-start`, `compact`, `status`).
+- `crates/sense-core`: safe Rust engine (`engine.rs`, `online.rs`, `lexical.rs`, `graph.rs`, `compactor.rs`, `features.rs`, `wal.rs`, `storage.rs`, `sproj.rs`, `codec.rs`, `controller.rs`, `sbit.rs`), isolated ARM64 NEON / x86_64 AVX2 kernels (`simd.rs`), and native benchmarks.
+- `crates/sense-daemon`: unified zero-dependency Rust binary (`sense`: `daemon`, `mcp`, `hook session-start`, `compact`, `status`) and 12 hardening integration tests (`tests_r9.rs`).
 - `crates/sense-capi`: C ABI (`extern "C"`) static/shared library for embedding in Go, C, C++, Swift, or Node.
 - `crates/sense-py`: PyO3 bindings (`import sense_core`).
 - `crates/sense-cli`: lightweight legacy CLI shim (`sense-cli`).
@@ -38,21 +39,37 @@ Everything in v1.0.0 runs in pure safe Rust (`#![deny(unsafe_code)]`, zero `.unw
 
 ## Benchmarks
 
-### Evolution from v0.3 to v1.0.0 (Apple M4 Pro, CPU only)
+### Evolution from v0.3 to v1.1.0 (Apple M4 Pro, CPU only)
 
-| Metric | v0.3 (Python + PyTorch) | v0.7 (Rust CLI + Py daemon) | v1.0.0 (Pure-Rust `sense`) |
+| Metric | v0.3 (Python + PyTorch) | v1.0.0 (Pure-Rust) | v1.1.0 (Hardened + Online STE) |
 |---|---:|---:|---:|
-| Binary size / external Cargo deps | N/A (570 MB venv) | 564 KB CLI + Python | **1.26 MB binary / 0 deps / 0 Python** |
-| Total RSS for 10 agent windows (ONNX) | 5,700 MB | 194.2 MB | **131.9 MB** (-43.2x vs v0.3) |
-| Server RSS in `--encoder-mode byo` | N/A | N/A | **3.42 MB** (HTTP p50 = 61 us) |
-| 10-window `sense_query` p50 / p95 | N/A (race) | 7.19 / 15.09 ms | **5.27 / 8.02 ms** |
-| `SessionStart` hook latency p50 / p95 | 22.1 / 22.6 ms | 2.73 / 3.35 ms | **2.66 / 2.98 ms** |
-| 10,000 tenants (160K facts, 1 CPU) | OOM / not supported | not supported | **125.7 MB RSS, 10 FDs, 10,418 QPS, 0 leaks** |
-| Cold tenant reload from disk (p50) | N/A | N/A | **393.9 us** |
+| External Cargo deps / Python runtime | PyTorch venv | 0 deps / 0 Python | **0 deps / 0 Python** |
+| Idle daemon CPU (2.0 s measurement) | N/A | 3.7% (250 us sleep) | **0.0% (`poll()` + native RSS)** |
+| Server RSS in `--encoder-mode byo` | N/A | 3.42 MB | **2.64 MB** |
+| Total RSS for 10 agent windows (ONNX) | 5,700 MB | 131.9 MB | **~110-132 MB** (-43x vs v0.3) |
+| `SIGKILL` <= 5 ms after 20 irreversible writes | N/A | 0/20 (500 ms flush) | **20/20 (100%, WAL replay)** |
+| 32 idle Keep-Alive HTTP -> 33rd HTTP / Unix | N/A | Blocked | **0.29 ms / 0.10 ms** |
+| 10,000 tenants (160K facts, 10K Zipf, `byo`) | OOM / N/A | 125.7 MB / 10,418 QPS | **87.6 MB / 17,452 QPS** (0 leaks) |
+| 10,000 tenants with `--online-adapt` ON | N/A | N/A | **104.7 MB / 18,917 QPS** (0 leaks) |
 | Exact-ID Top-1 recall (codes, IDs, hashes) | 45.0% | 100.0% | **100.0%** (BM25 + SIMD RRF, +2.3 us) |
-| Multilingual RU+EN Top-1 / Top-3 (75% noise) | EN only | 97.9% / 100.0% | **97.9% / 100.0%** (0.0% stale, 100% noise evict) |
+| Multilingual RU+EN Top-1 / Top-3 (75% noise) | EN only | 97.9% / 100.0% | **97.9% / 100.0%** (0.0% stale) |
 | Unseen 2-hop chain Pair Recall@5 (60 chains) | 6.7% | 88.3% | **88.3%** (CSR micro-graph, +0.75 us) |
-| Context compactor (35K -> 4K tokens) | 0.0% irrev (sliding) | 100% irrev, 0% stale | **0.73 ms p50 / 0.87 ms p95, 24.3x ratio** |
+| Context compactor (35K -> 4K tokens) | 0.0% irrev | 0.73 ms p50, 24.3x | **0.73 ms p50 / 0.87 ms p95, 24.3x** |
+
+### Online 1.58-bit STE self-adaptation (`--online-adapt`, B = 8 KB, unseen test, lower J is better)
+
+Each STE micro-step runs on CPU in **3.17 us p50 / 3.25 us p99** with bit-exact zero future leakage.
+
+| Model | Regime-Shift (Full / Phase-2) | Unseen Domain (Finance Alerts) | Noisy-TV Attack (800 CI logs -> Post-Attack J / Noise Evict) |
+|---|---:|---:|---:|
+| LRU | 0.4416 / 0.4373 | 0.5378 | 0.2335 / - |
+| GDSF | 0.3101 / 0.3161 | 0.4060 | 0.1500 / - |
+| ARC | 0.5702 / 0.6812 | 0.5601 | 0.3938 / - |
+| Frozen `sense` (default) | 0.3655 / 0.4158 | 0.5342 | 0.2497 / 15.3% |
+| `GhostOnly` ablation (no weight updates) | 0.3655 / 0.4158 (0.0%) | 0.5342 (0.0%) | - |
+| **`sense --online-adapt` (1.58-bit STE)** | **0.2384 (-34.8%) / 0.2251 (-45.9%)** | **0.2523 (-52.8%)** | **0.1140 (-54.3%) / 93.7%** |
+
+Why `--online-adapt` is opt-in (default OFF): on batch-ingest workloads where all writes arrive up front and queries arrive only at the very end of an episode (such as LongMemEval 32 KB), unused `LOCK` slots age out of the 32-slot ghost buffer before queries arrive (Delayed-Query Horizon), causing a +9.16% regression vs the frozen controller. Keeping `--online-adapt` opt-in preserves 0.00% regression and 0 extra RAM for stationary/batch workloads while giving streaming and domain-shift workloads up to -52.8% lower cost.
 
 ### Native Rust SIMD scan (Apple M4 Pro, CPU only, d_k = 128 ternary pointers)
 
@@ -81,7 +98,7 @@ Engine write / query p50 at 8 KB budget: `3.17 us / 1.50 us` in native Rust (`4.
 ## Build and test
 
 ```bash
-# 1. Build unified Rust binary `target/release/sense`, C ABI, strict clippy, and all tests
+# 1. Build unified Rust binary `target/release/sense`, C ABI, strict clippy, and all 35 workspace tests
 cargo build --release -p sense-core -p sense-capi -p sense-daemon
 cargo test --release --workspace
 cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
@@ -102,7 +119,7 @@ PYTHONPATH=python python -m sense_mcp.prepare_onnx
 ## Running as a microservice (HTTP/1.1 REST API)
 
 ```bash
-# Lightweight BYO-vector mode (~3.4 MB RSS, 61 us HTTP p50)
+# Lightweight BYO-vector mode (~2.6 MB RSS, 0.0% idle CPU, 17K+ QPS)
 ./target/release/sense daemon \
   --state-dir ~/.local/share/sense-memory \
   --http-addr 127.0.0.1:7878 \
@@ -111,18 +128,15 @@ PYTHONPATH=python python -m sense_mcp.prepare_onnx
   --max-hot-namespaces 512 \
   --encoder-mode byo
 
-# Or full local RU+EN ONNX mode (~90-108 MB RSS, 0 Python)
-./target/release/sense daemon \
-  --state-dir ~/.local/share/sense-memory \
-  --http-addr 127.0.0.1:7878 \
-  --api-key "your-secret-token" \
-  --encoder-mode onnx
+# Add `--online-adapt` for streaming regime-shift / domain-shift workloads
+# Or switch to `--encoder-mode onnx` for local RU+EN encoding (0 Python)
 ```
 
 HTTP endpoints (Bearer auth on `/v1/*`, open `/health`, 2 MiB max request body):
 
 - `GET /health`
 - `POST /v1/write`
+- `POST /v1/delete` / `DELETE /v1/fact?namespace=...&fact_id=...`
 - `POST /v1/query`
 - `POST /v1/compact`
 - `GET /v1/stats?namespace=...`
@@ -131,7 +145,7 @@ HTTP endpoints (Bearer auth on `/v1/*`, open `/health`, 2 MiB max request body):
 
 ## MCP server setup (zero Python, single binary)
 
-Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `target/release/sense`. Multiple windows share one local Pure-Rust daemon over `~/.local/share/sense-memory/sense.sock` (auto-started on first call):
+Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `target/release/sense`. Multiple windows share one local Pure-Rust daemon over `~/.local/share/sense-memory/sense.sock` (auto-started on first call, 0.0% idle CPU):
 
 ```json
 {
@@ -168,19 +182,20 @@ Optional `SessionStart` hook (~2.6 ms p50, injects top 5 LOCK invariants for the
 ### Go (`cgo` embedded or `HTTPClient`)
 
 ```go
-// HTTP client (zero dependencies, connects to `sense daemon --http-addr`)
 cli := sense.NewHTTPClient("http://127.0.0.1:7878", "your-secret-token")
 _, err := cli.Write(ctx, sense.WriteRequest{
     Namespace:      "user_42",
     FactID:         "rule_1",
     Text:           "Never break backward compatibility on public API responses.",
     Recoverability: "irreversible",
+    Tags:           []string{"api", "policy"},
 })
 hits, err := cli.Query(ctx, sense.QueryRequest{
     Namespace: "user_42",
     Query:     "backward compatibility API",
     TopK:      5,
 })
+_, err = cli.Delete(ctx, "user_42", "rule_1")
 ```
 
 ### TypeScript (zero npm dependencies)
@@ -198,6 +213,7 @@ await client.write({
   fact_id: "rule_1",
   text: "Never break backward compatibility on public API responses.",
   recoverability: "irreversible",
+  tags: ["api", "policy"],
 });
 
 const res = await client.query({
@@ -205,6 +221,8 @@ const res = await client.query({
   query: "backward compatibility API",
   top_k: 5,
 });
+
+await client.delete("user_42", "rule_1");
 ```
 
 ## Paper and citation
@@ -218,7 +236,7 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   year      = {2026},
   month     = dec,
   publisher = {Zenodo},
-  version   = {1.0.0},
+  version   = {1.1.0},
   doi       = {10.5281/zenodo.25616830},
   url       = {https://doi.org/10.5281/zenodo.25616830}
 }

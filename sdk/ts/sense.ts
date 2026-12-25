@@ -37,6 +37,7 @@ export interface WriteRequest {
   recoverability?: "irreversible" | "cheap" | "tool";
   lam?: number | "inf";
   source_ref?: string;
+  tags?: string[];
   auto_supersede?: boolean;
   supersedes_fact_id?: string;
   key_vec?: number[];
@@ -54,9 +55,20 @@ export interface WriteResponse {
   ptr_count: number;
   superseded_fact_ids: string[];
   contradiction_fact_ids: string[];
+  tags: string[];
   step: number;
   write_us: number;
   encode_ms: number;
+}
+
+export interface DeleteResponse {
+  namespace: string;
+  fact_id: string;
+  deleted: boolean;
+  used_bytes: number;
+  budget_bytes: number;
+  lock_count: number;
+  ptr_count: number;
 }
 
 export interface QueryRequest {
@@ -83,6 +95,7 @@ export interface QueryHit {
   valid_from: number;
   valid_to: number;
   superseded_by: string | null;
+  tags: string[];
 }
 
 export interface QueryResponse {
@@ -193,6 +206,11 @@ export class SenseClient {
 
   write(req: WriteRequest): Promise<WriteResponse> {
     return this.request<WriteResponse>("POST", "/v1/write", req);
+  }
+
+  delete(namespace: string, factId: string): Promise<DeleteResponse> {
+    const qs = `namespace=${encodeURIComponent(namespace)}&fact_id=${encodeURIComponent(factId)}`;
+    return this.request<DeleteResponse>("DELETE", `/v1/fact?${qs}`);
   }
 
   query(req: QueryRequest): Promise<QueryResponse> {

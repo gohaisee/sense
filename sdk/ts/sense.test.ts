@@ -70,7 +70,7 @@ describe("SENSE v1.0.0 TypeScript SDK against live Pure-Rust daemon", () => {
   test("health & Bearer auth enforcement (401)", async () => {
     const h = await client.health();
     expect(h.ok).toBe(true);
-    expect(h.version).toBe("1.0.0");
+    expect(h.version).toBe("1.1.0");
     expect(h.runtime).toBe("pure_rust");
     expect(h.torch_loaded).toBe(false);
 
@@ -161,5 +161,38 @@ describe("SENSE v1.0.0 TypeScript SDK against live Pure-Rust daemon", () => {
     expect((snap.saved_count as number) >= 11).toBe(true);
     const nss = await client.namespaces();
     expect(nss.count).toBeGreaterThanOrEqual(11);
+
+    // Tags + Delete lifecycle
+    const wt = await client.write({
+      namespace: "ts_del_ns",
+      fact_id: "ts_tag_1",
+      text: "Zero-LLM rule for TS SDK testing.",
+      recoverability: "irreversible",
+      tags: ["ts_marker_88"],
+      key_vec: unitVec(128, 70),
+    });
+    expect(wt.tags).toContain("ts_marker_88");
+    const qt = await client.query({
+      namespace: "ts_del_ns",
+      query: "ts_marker_88",
+      query_vec: unitVec(128, 71),
+      include_global: false,
+      top_k: 3,
+    });
+    expect(qt.hits.length).toBeGreaterThan(0);
+    expect(qt.hits[0].fact_id).toBe("ts_tag_1");
+    expect(qt.hits[0].tags).toContain("ts_marker_88");
+
+    const del = await client.delete("ts_del_ns", "ts_tag_1");
+    expect(del.deleted).toBe(true);
+    expect(del.used_bytes).toBeLessThan(wt.used_bytes);
+    const qt2 = await client.query({
+      namespace: "ts_del_ns",
+      query: "ts_marker_88",
+      query_vec: unitVec(128, 70),
+      include_global: false,
+      top_k: 3,
+    });
+    expect(qt2.hits.length).toBe(0);
   });
 });
