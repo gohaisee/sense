@@ -4,27 +4,46 @@
 
 CPU-native bounded memory engine for AI agents.
 
-When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB) and runs entirely on CPU without a GPU.
+When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB per namespace) and runs entirely on CPU without a GPU or PyTorch.
 
 ## How it works
 
 Every incoming item is scored by a 559-byte 1.58-bit ternary controller (`{-1, 0, +1}`, multiplication-free add/sub inference) and routed to one of three states:
 
 - `LOCK` (L1, INT8 key + payload): high-value irreversible facts that cannot be re-fetched if lost.
-- `POINTERIZE` (L2, compact 1.58-bit ternary bitmask key + external pointer): useful facts that can be re-read from a cheap local file, database, or tool for cost `lambda`.
-- `EVICT`: low-value chatter, logs, and distractors dropped before polluting the index.
+- `POINTERIZE` (L2, compact 1.58-bit ternary bitmask key + external pointer): useful facts that can be re-read from a cheap local file, database, or tool for cost `lambda`. When a namespace exceeds 90% fill, elastic pointer overflow expands the L2 pool up to 50% of budget instead of dropping recoverable facts.
+- `EVICT`: low-value chatter, CI logs, and distractors dropped before polluting the index.
 
 Queries run in two tiers: L1 (`INT8` cosine) first at zero refetch cost, then L2 (SIMD ternary `AND + POPCNT` bit-scan) gated by a cost-aware refetch budget.
 
+In v0.4, multiple agent windows share a single local Unix-socket daemon (`python/sense_mcp/daemon.py`) backed by a split mmap INT8 ONNX multilingual encoder (`intfloat/multilingual-e5-small`, MIT license, zero PyTorch at runtime), isolated per-project namespaces plus a shared `global` layer, and a lightweight stdlib-only stdio MCP bridge (`python/sense_mcp/bridge.py`).
+
 ## Repository layout
 
-- `crates/sense-core`: Rust engine, 5-trit `.sbit` codec, checksummed snapshots (`SSNP v2`), ARM64 NEON / x86_64 AVX2 SIMD kernels (isolated in `simd.rs`, `#![deny(unsafe_code)]` everywhere else), and native benchmarks.
+- `crates/sense-core`: Rust engine, elastic pointer overflow, `top_locks` invariant export, 5-trit `.sbit` codec, checksummed snapshots (`SSNP v2`), ARM64 NEON / x86_64 AVX2 SIMD kernels (isolated in `simd.rs`, `#![deny(unsafe_code)]` everywhere else), and native benchmarks.
 - `crates/sense-capi`: C ABI (`extern "C"`) shared/static library for embedding in C, C++, Go, Swift, or Node.
 - `crates/sense-py`: PyO3 bindings (`import sense_core`).
-- `python/sense_mcp`: local stdio JSON-RPC 2.0 MCP server (`sense_write`, `sense_query`, `sense_stats`, `sense_snapshot`) with SQLite external payload store and bundled default weights.
-- `tests/`: Python core, fuzz, snapshot-corruption, and stdio MCP integration tests.
+- `python/sense_mcp`:
+  - `daemon.py`: shared local Unix-socket daemon with one ONNX encoder in RAM, per-namespace Rust engines, SQLite WAL store, and atomic `SSNP v2` snapshots.
+  - `bridge.py`: stdlib-only stdio JSON-RPC 2.0 MCP bridge (`sense_write`, `sense_query`, `sense_stats`, `sense_snapshot`, `sense_namespaces`), < 40 ms startup, lazy daemon auto-start, transparent reconnect after `SIGKILL`.
+  - `onnx_encoder.py` + `prepare_onnx.py`: zero-PyTorch split mmap INT8 ONNX encoder (EN + RU + mixed code/domain text) and one-time asset splitter.
+  - `session_hook.py`: < 25 ms `SessionStart` hook injecting top LOCK invariants into a new agent session.
+  - `server.py` + `encoder.py`: legacy standalone single-process stdio MCP server.
+  - `assets/`: bundled 559-byte ternary controllers (`.sbit`) and 128d projectors (`.npz`).
+- `tests/`: Python core, fuzz, snapshot-corruption, stdio MCP, and daemon/hook tests.
 
 ## Benchmarks
+
+### Shared daemon v0.4 (10 concurrent agent windows, Apple M4 Pro, CPU only, 0 PyTorch)
+
+| Metric | v0.3 (10 standalone PyTorch MCPs) | v0.4 (1 mmap ONNX daemon + 10 stdlib bridges) |
+|---|---:|---:|
+| Total RSS across 10 agent windows | ~5,700 MB | **357.2 MB** (175.1 MB daemon + 182.3 MB bridges, -16.0x) |
+| `sense_query` latency (10 windows, 2,000 ops) | snapshot race | **7.19 ms p50 / 15.09 ms p95** |
+| `SIGKILL` recovery + namespace isolation | no daemon | **0 errors, 0.0% cross-namespace leaks** |
+| Multilingual RU+EN Top-3 Recall (75% CI noise) | EN only | **100.0%** across RU->RU, EN->EN, RU->EN, EN->RU (0.0% stale) |
+| Overload stress (85 facts in 8 KB budget) | 10 PTR cap (76.9% recall) | **29 PTRs (100.0% recoverable recall)** |
+| `SessionStart` invariant hook latency | none | **22.1 ms p50 / 22.6 ms p95** |
 
 ### Native Rust SIMD scan (Apple M4 Pro, CPU only, d_k = 128 ternary pointers)
 
@@ -61,25 +80,55 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run --release -p sense-core --bin sense-bench
 cargo run --release -p sense-core --bin sense-scale-bench
 
-# Python extension (requires Python 3.11+ and maturin)
+# Python extension + zero-PyTorch ONNX daemon runtime (Python 3.11+)
 python3 -m venv .venv
 source .venv/bin/activate
-pip install maturin numpy torch transformers safetensors
+pip install maturin numpy onnxruntime sentencepiece onnx
 (cd crates/sense-py && maturin develop --release)
-python -m unittest discover -s tests -v
+
+# One-time download and split of the MIT-licensed multilingual-e5-small INT8 ONNX model
+PYTHONPATH=python python -m sense_mcp.prepare_onnx
+
+# Run tests
+PYTHONPATH=python python -m unittest discover -s tests -v
 ```
 
-## MCP server setup
+## MCP server setup (v0.4 shared daemon)
 
-Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `python/sense_mcp/server.py`:
+Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `python/sense_mcp/bridge.py`. Multiple agent windows automatically share one local daemon over `~/.local/share/sense-memory/sense.sock`:
 
 ```json
 {
   "mcpServers": {
-    "sense": {
-      "command": "/path/to/.venv/bin/python",
-      "args": ["/path/to/sense/python/sense_mcp/server.py", "--budget-bytes", "8192"]
+    "sense-memory": {
+      "command": "python3",
+      "args": [
+        "-u",
+        "/path/to/sense/python/sense_mcp/bridge.py",
+        "--budget-bytes",
+        "32768"
+      ],
+      "env": {
+        "SENSE_DAEMON_PYTHON": "/path/to/sense/.venv/bin/python",
+        "SENSE_STATE_DIR": "~/.local/share/sense-memory"
+      }
     }
+  }
+}
+```
+
+Optional `SessionStart` hook (injects top 5 LOCK invariants for the current repo namespace + `global` in ~22 ms):
+
+```json
+{
+  "sense-memory-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 /path/to/sense/python/sense_mcp/session_hook.py",
+        "timeout": 2
+      }
+    ]
   }
 }
 ```
@@ -95,7 +144,7 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   year      = {2026},
   month     = dec,
   publisher = {Zenodo},
-  version   = {0.3.0},
+  version   = {0.4.0},
   doi       = {10.5281/zenodo.25616830},
   url       = {https://doi.org/10.5281/zenodo.25616830}
 }

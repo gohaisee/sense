@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use SENSE in research or engineering benchmarks, please cite it as below."
 type: software
 title: "SENSE: Recoverability-Aware Three-Mode Bounded Memory with 1.58-Bit Ternary Control on CPU"
-version: 0.3.0
+version: 0.4.0
 date-released: 2026-12-25
 doi: 10.5281/zenodo.25616830
 url: "https://github.com/gohaisee/sense"
