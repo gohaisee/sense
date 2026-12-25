@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "sense-core"
-version = "0.4.0"
+version = "0.7.0"
 license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11"
 

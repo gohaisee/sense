@@ -9,7 +9,8 @@ use pyo3::types::{PyBytes, PyDict};
 use ::sense_core::codec::{Codec, QueryRepr, encode_ptr_key};
 use ::sense_core::simd;
 use ::sense_core::{
-    AdaptivePressureConfig, SenseConfig, SenseCoreEngine, SlotMode, SourceType, TernaryController,
+    AdaptivePressureConfig, CompactConfig, CompactTurn, SenseConfig, SenseCoreEngine, SlotMode,
+    SourceType, TernaryController, TurnKind, TurnRole, sense_compact,
 };
 
 #[pyclass(name = "TernaryController")]
@@ -242,6 +243,227 @@ impl PySenseCoreEngine {
         Ok((dec.as_str().to_string(), score))
     }
 
+    #[pyo3(signature = (fact_id, step, source_type, lam, key_vec, ctrl_features_base, payload = "", source_ref = "", auto_supersede = false, explicit_supersedes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_bitemporal(
+        &mut self,
+        fact_id: String,
+        step: u64,
+        source_type: u8,
+        lam: f32,
+        key_vec: Vec<f32>,
+        ctrl_features_base: Vec<f32>,
+        payload: &str,
+        source_ref: &str,
+        auto_supersede: bool,
+        explicit_supersedes: Option<&str>,
+    ) -> PyResult<(String, f32, Vec<String>, Vec<String>)> {
+        let src = SourceType::from_u8(source_type).map_err(PyValueError::new_err)?;
+        if key_vec.len() != self.inner.config.d_k {
+            return Err(PyValueError::new_err(format!(
+                "key_vec length mismatch: expected {}, got {}",
+                self.inner.config.d_k,
+                key_vec.len()
+            )));
+        }
+        if let Some(ctrl) = self.inner.controller()
+            && ctrl_features_base.len() + 4 != ctrl.in_dim
+        {
+            return Err(PyValueError::new_err(format!(
+                "ctrl_features_base length mismatch: expected {}, got {}",
+                ctrl.in_dim.saturating_sub(4),
+                ctrl_features_base.len()
+            )));
+        }
+        let (dec, score, sup, con) = self.inner.write_bitemporal(
+            fact_id,
+            step,
+            src,
+            lam,
+            &key_vec,
+            &ctrl_features_base,
+            payload.to_string(),
+            source_ref.to_string(),
+            auto_supersede,
+            explicit_supersedes,
+        );
+        Ok((dec.as_str().to_string(), score, sup, con))
+    }
+
+    fn supersede_fact(&mut self, old_fact_id: &str, new_fact_id: &str, step: u64) -> bool {
+        self.inner.supersede_slot(old_fact_id, new_fact_id, step)
+    }
+
+    #[pyo3(signature = (query_vec, query_text, step, top_k = None, rrf_k = 10.0, lex_weight = 0.8, as_of = None, include_history = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_bitemporal<'py>(
+        &mut self,
+        py: Python<'py>,
+        query_vec: Vec<f32>,
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+        as_of: Option<u64>,
+        include_history: bool,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        if query_vec.len() != self.inner.config.d_k {
+            return Err(PyValueError::new_err(format!(
+                "query_vec length mismatch: expected {}, got {}",
+                self.inner.config.d_k,
+                query_vec.len()
+            )));
+        }
+        let hits = self.inner.query_bitemporal(
+            &query_vec,
+            query_text,
+            step,
+            top_k,
+            rrf_k,
+            lex_weight,
+            as_of,
+            include_history,
+        );
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let d = PyDict::new(py);
+            d.set_item("fact_id", h.fact_id)?;
+            d.set_item(
+                "mode",
+                match h.mode {
+                    SlotMode::Lock => "LOCK",
+                    SlotMode::Ptr => "PTR",
+                },
+            )?;
+            d.set_item("score", h.score)?;
+            d.set_item("lam", h.lam)?;
+            d.set_item("source_type", h.source_type as u8)?;
+            d.set_item("payload", h.payload)?;
+            d.set_item("source_ref", h.source_ref)?;
+            d.set_item("valid_from", h.valid_from)?;
+            d.set_item("valid_to", h.valid_to)?;
+            d.set_item("superseded_by", h.superseded_by)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (query_vec, query_text, step, top_k = None, rrf_k = 10.0, lex_weight = 0.8))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_hybrid<'py>(
+        &mut self,
+        py: Python<'py>,
+        query_vec: Vec<f32>,
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        if query_vec.len() != self.inner.config.d_k {
+            return Err(PyValueError::new_err(format!(
+                "query_vec length mismatch: expected {}, got {}",
+                self.inner.config.d_k,
+                query_vec.len()
+            )));
+        }
+        let hits = self.inner.query_hybrid(&query_vec, query_text, step, top_k, rrf_k, lex_weight);
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let d = PyDict::new(py);
+            d.set_item("fact_id", h.fact_id)?;
+            d.set_item(
+                "mode",
+                match h.mode {
+                    SlotMode::Lock => "LOCK",
+                    SlotMode::Ptr => "PTR",
+                },
+            )?;
+            d.set_item("score", h.score)?;
+            d.set_item("lam", h.lam)?;
+            d.set_item("source_type", h.source_type as u8)?;
+            d.set_item("payload", h.payload)?;
+            d.set_item("source_ref", h.source_ref)?;
+            d.set_item("valid_from", h.valid_from)?;
+            d.set_item("valid_to", h.valid_to)?;
+            d.set_item("superseded_by", h.superseded_by)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (query_vec, query_text, step, top_k = None, rrf_k = 10.0, lex_weight = 0.8, enable_graph_hop = true, graph_boost = 0.72, max_df_ratio = 0.08, top_anchors = 2))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_hybrid_graph<'py>(
+        &mut self,
+        py: Python<'py>,
+        query_vec: Vec<f32>,
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+        enable_graph_hop: bool,
+        graph_boost: f32,
+        max_df_ratio: f32,
+        top_anchors: usize,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        if query_vec.len() != self.inner.config.d_k {
+            return Err(PyValueError::new_err(format!(
+                "query_vec length mismatch: expected {}, got {}",
+                self.inner.config.d_k,
+                query_vec.len()
+            )));
+        }
+        let hits = self.inner.query_hybrid_graph(
+            &query_vec,
+            query_text,
+            step,
+            top_k,
+            rrf_k,
+            lex_weight,
+            enable_graph_hop,
+            graph_boost,
+            max_df_ratio,
+            top_anchors,
+        );
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let d = PyDict::new(py);
+            d.set_item("fact_id", h.fact_id)?;
+            d.set_item(
+                "mode",
+                match h.mode {
+                    SlotMode::Lock => "LOCK",
+                    SlotMode::Ptr => "PTR",
+                },
+            )?;
+            d.set_item("score", h.score)?;
+            d.set_item("lam", h.lam)?;
+            d.set_item("source_type", h.source_type as u8)?;
+            d.set_item("payload", h.payload)?;
+            d.set_item("source_ref", h.source_ref)?;
+            d.set_item("valid_from", h.valid_from)?;
+            d.set_item("valid_to", h.valid_to)?;
+            d.set_item("superseded_by", h.superseded_by)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    fn lexical_index_bytes(&self) -> usize {
+        self.inner.lexical_index_bytes()
+    }
+
+    fn graph_index_bytes(&self) -> usize {
+        self.inner.graph_index_bytes()
+    }
+
+    fn graph_edge_count(&self) -> usize {
+        self.inner.graph_edge_count()
+    }
+
     #[pyo3(signature = (query_vec, step, top_k = None))]
     fn query<'py>(
         &mut self,
@@ -274,24 +496,9 @@ impl PySenseCoreEngine {
             d.set_item("source_type", h.source_type as u8)?;
             d.set_item("payload", h.payload)?;
             d.set_item("source_ref", h.source_ref)?;
-            out.push(d);
-        }
-        Ok(out)
-    }
-
-    #[pyo3(signature = (limit = 5))]
-    fn top_locks<'py>(&self, py: Python<'py>, limit: usize) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let hits = self.inner.top_locks(limit);
-        let mut out = Vec::with_capacity(hits.len());
-        for h in hits {
-            let d = PyDict::new(py);
-            d.set_item("fact_id", h.fact_id)?;
-            d.set_item("mode", "LOCK")?;
-            d.set_item("score", h.score)?;
-            d.set_item("lam", h.lam)?;
-            d.set_item("source_type", h.source_type as u8)?;
-            d.set_item("payload", h.payload)?;
-            d.set_item("source_ref", h.source_ref)?;
+            d.set_item("valid_from", h.valid_from)?;
+            d.set_item("valid_to", h.valid_to)?;
+            d.set_item("superseded_by", h.superseded_by)?;
             out.push(d);
         }
         Ok(out)
@@ -314,6 +521,24 @@ impl PySenseCoreEngine {
         let src = SourceType::from_u8(q_source_type).map_err(PyValueError::new_err)?;
         let refs: Vec<&str> = gold_fact_ids.iter().map(String::as_str).collect();
         Ok(self.inner.query_eval_gold(&query_vec, step, src, &refs))
+    }
+
+    #[pyo3(signature = (limit = 5))]
+    fn top_locks<'py>(&self, py: Python<'py>, limit: usize) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let hits = self.inner.top_locks(limit);
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let d = PyDict::new(py);
+            d.set_item("fact_id", h.fact_id)?;
+            d.set_item("mode", "LOCK")?;
+            d.set_item("score", h.score)?;
+            d.set_item("lam", h.lam)?;
+            d.set_item("source_type", h.source_type as u8)?;
+            d.set_item("payload", h.payload)?;
+            d.set_item("source_ref", h.source_ref)?;
+            out.push(d);
+        }
+        Ok(out)
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -421,11 +646,117 @@ fn bench_ternary_scan_rust(
     Ok(d)
 }
 
+#[pyfunction]
+#[pyo3(signature = (turns, target_token_budget = 4000, keep_recent_turns = 6, enable_change_guard = true, enable_pointerize = true, controller = None))]
+fn compact_turns<'py>(
+    py: Python<'py>,
+    turns: Vec<Bound<'py, PyDict>>,
+    target_token_budget: usize,
+    keep_recent_turns: usize,
+    enable_change_guard: bool,
+    enable_pointerize: bool,
+    controller: Option<PyRef<'py, PyTernaryController>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut parsed = Vec::with_capacity(turns.len());
+    for (idx, d) in turns.iter().enumerate() {
+        let turn_id: String = d
+            .get_item("turn_id")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_else(|| format!("t_{idx}"));
+        let role_s: String = d
+            .get_item("role")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_else(|| "user".to_string());
+        let kind_s: String = d
+            .get_item("kind")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_else(|| "chat".to_string());
+        let text: String = d
+            .get_item("text")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_default();
+        let token_count: usize = d
+            .get_item("token_count")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(0);
+        let source_ref: String = d
+            .get_item("source_ref")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_default();
+        let lam: f32 = d
+            .get_item("lam")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or(f32::INFINITY);
+        let key_vec: Vec<f32> = d
+            .get_item("key_vec")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_default();
+        let ctrl_features: Vec<f32> = d
+            .get_item("ctrl_features")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_default();
+
+        parsed.push(CompactTurn {
+            turn_id,
+            role: TurnRole::from_str_lossy(&role_s),
+            kind: TurnKind::from_str_lossy(&kind_s),
+            text,
+            token_count,
+            source_ref,
+            lam,
+            key_vec,
+            ctrl_features,
+        });
+    }
+
+    let cfg = CompactConfig {
+        target_token_budget,
+        keep_recent_turns,
+        enable_change_guard,
+        enable_pointerize,
+    };
+    let ctrl_ref = controller.as_ref().map(|c| &c.inner);
+    let t0 = Instant::now();
+    let res = sense_compact(&parsed, cfg, ctrl_ref);
+    let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+
+    let out_turns: Vec<Bound<'py, PyDict>> = res
+        .turns
+        .into_iter()
+        .map(|ct| {
+            let td = PyDict::new(py);
+            td.set_item("turn_id", ct.turn_id)?;
+            td.set_item("role", ct.role.as_str())?;
+            td.set_item("kind", ct.kind.as_str())?;
+            td.set_item("action", ct.action.as_str())?;
+            td.set_item("text", ct.text)?;
+            td.set_item("orig_tokens", ct.orig_tokens)?;
+            td.set_item("out_tokens", ct.out_tokens)?;
+            td.set_item("source_ref", ct.source_ref)?;
+            td.set_item("superseded_by", ct.superseded_by)?;
+            Ok(td)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let out = PyDict::new(py);
+    out.set_item("turns", out_turns)?;
+    out.set_item("orig_total_tokens", res.orig_total_tokens)?;
+    out.set_item("out_total_tokens", res.out_total_tokens)?;
+    out.set_item("target_token_budget", res.target_token_budget)?;
+    out.set_item("kept_verbatim_count", res.kept_verbatim_count)?;
+    out.set_item("pointerized_count", res.pointerized_count)?;
+    out.set_item("dropped_count", res.dropped_count)?;
+    out.set_item("superseded_count", res.superseded_count)?;
+    out.set_item("compact_us", elapsed_us)?;
+    Ok(out)
+}
+
 #[pymodule]
 fn sense_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTernaryController>()?;
     m.add_class::<PySenseCoreEngine>()?;
     m.add_function(wrap_pyfunction!(active_simd_backend, m)?)?;
     m.add_function(wrap_pyfunction!(bench_ternary_scan_rust, m)?)?;
+    m.add_function(wrap_pyfunction!(compact_turns, m)?)?;
     Ok(())
 }
