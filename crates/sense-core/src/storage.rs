@@ -981,7 +981,7 @@ impl TenantManager {
             .wal
             .read()
             .map_err(|_| "wal read lock poisoned".to_string())?;
-        for (h, eng_tags) in raw_hits.into_iter().zip(hit_tags.into_iter()) {
+        for (h, eng_tags) in raw_hits.into_iter().zip(hit_tags) {
             let tags = if !eng_tags.is_empty() {
                 eng_tags
             } else {
