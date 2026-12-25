@@ -162,7 +162,10 @@ pub fn current_rss_mb_native() -> f64 {
 const PROT_READ: c_int = 0x1;
 const MAP_PRIVATE: c_int = 0x2;
 const RTLD_NOW: c_int = 0x2;
+#[cfg(target_os = "macos")]
 const RTLD_LOCAL: c_int = 0x4;
+#[cfg(not(target_os = "macos"))]
+const RTLD_LOCAL: c_int = 0x0;
 
 unsafe extern "C" {
     fn mmap(
