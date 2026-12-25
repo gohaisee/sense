@@ -10,7 +10,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_short, c_void};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -27,8 +27,53 @@ extern "C" fn handle_shutdown_sig(_sig: c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: c_int,
+    pub events: c_short,
+    pub revents: c_short,
+}
+
+pub const POLLIN: c_short = 0x0001;
+pub const POLLERR: c_short = 0x0008;
+pub const POLLHUP: c_short = 0x0010;
+pub const POLLNVAL: c_short = 0x0020;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimeValue {
+    seconds: i32,
+    microseconds: i32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTaskBasicInfo {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time: MachTimeValue,
+    system_time: MachTimeValue,
+    policy: i32,
+    suspend_count: i32,
+}
+
+#[cfg(target_os = "macos")]
+const MACH_TASK_BASIC_INFO: u32 = 20;
+
 unsafe extern "C" {
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: c_int) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn mach_task_self() -> u32;
+    #[cfg(target_os = "macos")]
+    fn task_info(
+        target_task: u32,
+        flavor: u32,
+        task_info_out: *mut c_void,
+        task_info_out_cnt: *mut u32,
+    ) -> c_int;
 }
 
 /// Install async-signal-safe `SIGINT` / `SIGTERM` handlers setting `SHUTDOWN_REQUESTED`.
@@ -43,6 +88,71 @@ pub fn install_shutdown_signals() {
 #[inline]
 pub fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Safe wrapper around POSIX `poll()` for zero-busy-wait event multiplexing.
+pub fn poll_fds(fds: &mut [PollFd], timeout_ms: c_int) -> c_int {
+    if fds.is_empty() {
+        return 0;
+    }
+    // SAFETY: `fds.as_mut_ptr()` points to `fds.len()` valid `PollFd` structs for the duration of `poll`.
+    unsafe { poll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) }
+}
+
+/// Zero-fork, real-time current resident memory (RSS) in MiB.
+pub fn current_rss_mb_native() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: MachTimeValue {
+                seconds: 0,
+                microseconds: 0,
+            },
+            system_time: MachTimeValue {
+                seconds: 0,
+                microseconds: 0,
+            },
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `info` has exact `MACH_TASK_BASIC_INFO` layout and `count` matches its u32 word length.
+        let kr = unsafe {
+            task_info(
+                mach_task_self(),
+                MACH_TASK_BASIC_INFO,
+                (&mut info as *mut MachTaskBasicInfo).cast::<c_void>(),
+                &mut count,
+            )
+        };
+        if kr == 0 {
+            let mb = (info.resident_size as f64) / (1024.0 * 1024.0);
+            return (mb * 100.0).round() / 100.0;
+        }
+        0.0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let kb_str = rest.split_whitespace().next().unwrap_or("0");
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        let mb = kb / 1024.0;
+                        return (mb * 100.0).round() / 100.0;
+                    }
+                }
+            }
+        }
+        0.0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0.0
+    }
 }
 
 // ---------------------------------------------------------------------------

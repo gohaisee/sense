@@ -1,24 +1,35 @@
-//! Pure-Rust Daemon Service + Unix Socket (`0600`) + HTTP/1.1 REST API (`std::net` + bounded thread pool).
+//! Pure-Rust Daemon Service + Isolated Unix Socket (`0600`) + Non-Starving `poll()` HTTP/1.1 Server.
 //!
-//! Strictly `#![deny(unsafe_code)]`, zero external dependencies (zero tokio/axum/actix/rusqlite/python),
-//! zero `.unwrap()`/`.expect()`/`panic!()`.
+//! Strictly `#![deny(unsafe_code)]`, zero external dependencies, zero `.unwrap()`/`.expect()`/`panic!()`.
+//!
+//! Hardened v1.1.0 architecture:
+//! - Zero-busy-wait POSIX `poll()` multiplexing on Unix listener, TCP listener, and parked idle
+//!   HTTP Keep-Alive sockets (<= 0.1% idle CPU).
+//! - Isolated Unix worker pool + HTTP worker pool so HTTP load can never starve local `mcp`/`hook`.
+//! - Idle Keep-Alive sockets are parked on `poll()` without occupying any worker thread (32+ idle
+//!   HTTP clients never block the 33rd HTTP request or Unix socket!), with hard idle timeout and
+//!   backpressure `Connection: close`.
+//! - Strict bounded HTTP parser: request-line <= 8 KiB, single header <= 8 KiB, total headers <= 32 KiB,
+//!   header count <= 64, body <= 2 MiB with 10s slowloris deadline -> clean `400`/`413`/`431`.
+//! - Zero-fork RSS measurement via `mach_task_basic_info` (macOS) / `/proc/self/status` (Linux).
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sense_core::compactor::{CompactConfig, CompactTurn, TurnKind, TurnRole, sense_compact};
 use sense_core::controller::TernaryController;
 use sense_core::engine::SourceType;
+use sense_core::online::OnlineConfig;
 use sense_core::simd::active_simd_backend;
 use sense_core::storage::{
     ResolvedHit, TenantManager, TenantManagerConfig, normalize_namespace,
@@ -27,12 +38,22 @@ use sense_core::wal::fnv1a_64;
 
 use crate::encoder::NativeEncoder;
 use crate::json::{JsonVal, parse_json};
-use crate::ort_ffi::{install_shutdown_signals, shutdown_requested};
+use crate::ort_ffi::{
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, current_rss_mb_native, install_shutdown_signals,
+    poll_fds, shutdown_requested,
+};
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
+
 const MAX_UNIX_REQ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_REQ_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_HTTP_HEADER_COUNT: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_CONNS: usize = 64;
+const HTTP_KEEPALIVE_IDLE_MS: u64 = 8_000;
+const HTTP_BODY_DEADLINE_SECS: u64 = 10;
 
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -45,6 +66,7 @@ pub struct DaemonConfig {
     pub flush_interval_ms: u64,
     pub workers: usize,
     pub sync_wal_on_write: bool,
+    pub online_adapt: bool,
 }
 
 pub struct SenseService {
@@ -60,12 +82,17 @@ impl SenseService {
         controller: Option<TernaryController>,
         encoder: NativeEncoder,
     ) -> Result<Self, String> {
+        let online = OnlineConfig {
+            enabled: cfg.online_adapt,
+            ..OnlineConfig::default()
+        };
         let mgr_cfg = TenantManagerConfig {
             state_dir: cfg.state_dir.clone(),
             budget_bytes: cfg.budget_bytes,
             d_k: cfg.d_k,
             max_hot_namespaces: cfg.max_hot_namespaces,
             sync_wal_on_write: cfg.sync_wal_on_write,
+            online,
         };
         let manager = TenantManager::open(mgr_cfg, controller)?;
         Ok(Self {
@@ -95,6 +122,7 @@ impl SenseService {
             ("cold_reloads".into(), JsonVal::Int(mst.cold_reloads as i64)),
             ("cold_evictions".into(), JsonVal::Int(mst.cold_evictions as i64)),
             ("wal_live_entries".into(), JsonVal::Int(mst.wal.live_entries as i64)),
+            ("wal_total_records".into(), JsonVal::Int(mst.wal.total_records as i64)),
             ("wal_file_bytes".into(), JsonVal::Int(mst.wal.file_bytes as i64)),
         ]))
     }
@@ -140,6 +168,7 @@ impl SenseService {
             .and_then(JsonVal::as_str)
             .filter(|s| !s.is_empty());
 
+        let tags = parse_tags(params.obj_get("tags"));
         let supplied_vec = params.obj_get("key_vec").and_then(JsonVal::as_f32_vec);
         let supplied_ctrl = params.obj_get("ctrl_features").and_then(JsonVal::as_f32_vec);
 
@@ -147,7 +176,7 @@ impl SenseService {
             self.encoder
                 .encode_or_byo(text, false, supplied_vec.as_deref())?;
 
-        let out = self.manager.write(
+        let out = self.manager.write_with_tags(
             Some(&ns),
             fact_id,
             src,
@@ -159,6 +188,7 @@ impl SenseService {
             source_ref,
             auto_supersede,
             explicit_sup,
+            tags,
         )?;
 
         Ok(JsonVal::Obj(vec![
@@ -178,9 +208,43 @@ impl SenseService {
                 "contradiction_fact_ids".into(),
                 JsonVal::Arr(out.contradiction_fact_ids.into_iter().map(JsonVal::Str).collect()),
             ),
+            (
+                "tags".into(),
+                JsonVal::Arr(out.tags.into_iter().map(JsonVal::Str).collect()),
+            ),
             ("step".into(), JsonVal::Int(out.step as i64)),
             ("write_us".into(), JsonVal::Num(round2(out.write_us))),
             ("encode_ms".into(), JsonVal::Num(round2(enc_ms))),
+        ]))
+    }
+
+    pub fn op_delete(&self, params: &JsonVal) -> Result<JsonVal, String> {
+        let fact_id = params
+            .obj_get("fact_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "sense_delete requires non-empty string 'fact_id'".to_string())?;
+        let raw_ns = params.obj_get("namespace").and_then(JsonVal::as_str);
+        let out = self.manager.delete(raw_ns, fact_id)?;
+        Ok(JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str(out.namespace)),
+            ("fact_id".into(), JsonVal::Str(out.fact_id)),
+            ("deleted".into(), JsonVal::Bool(out.deleted)),
+            ("used_bytes".into(), JsonVal::Int(out.used_bytes as i64)),
+            ("budget_bytes".into(), JsonVal::Int(out.budget_bytes as i64)),
+            ("lock_count".into(), JsonVal::Int(out.lock_count as i64)),
+            ("ptr_count".into(), JsonVal::Int(out.ptr_count as i64)),
+        ]))
+    }
+
+    pub fn op_compact_wal(&self) -> Result<JsonVal, String> {
+        let st = self.manager.compact_wal()?;
+        Ok(JsonVal::Obj(vec![
+            ("compacted".into(), JsonVal::Bool(true)),
+            ("live_entries".into(), JsonVal::Int(st.live_entries as i64)),
+            ("total_records".into(), JsonVal::Int(st.total_records as i64)),
+            ("file_bytes".into(), JsonVal::Int(st.file_bytes as i64)),
+            ("epoch".into(), JsonVal::Int(st.epoch as i64)),
         ]))
     }
 
@@ -431,6 +495,7 @@ impl SenseService {
             ("cold_reloads".into(), JsonVal::Int(mst.cold_reloads as i64)),
             ("cold_evictions".into(), JsonVal::Int(mst.cold_evictions as i64)),
             ("wal_live_entries".into(), JsonVal::Int(mst.wal.live_entries as i64)),
+            ("wal_total_records".into(), JsonVal::Int(mst.wal.total_records as i64)),
             ("wal_file_bytes".into(), JsonVal::Int(mst.wal.file_bytes as i64)),
             ("total_lock_count".into(), JsonVal::Int(tot_locks)),
             ("total_ptr_count".into(), JsonVal::Int(tot_ptrs)),
@@ -445,6 +510,13 @@ impl SenseService {
             .and_then(JsonVal::as_str)
             .filter(|s| !s.is_empty());
         let saved = self.manager.snapshot(raw_ns)?;
+        let do_compact = params
+            .obj_get("compact_wal")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        if do_compact {
+            let _ = self.manager.compact_wal();
+        }
         if raw_ns.is_some()
             && let Some(first) = saved.first()
         {
@@ -519,10 +591,12 @@ impl SenseService {
         let res = match op {
             "health" => self.op_health(),
             "write" => self.op_write(params),
+            "delete" => self.op_delete(params),
             "query" => self.op_query(params),
             "top_locks" => self.op_top_locks(params),
             "stats" => self.op_stats(params),
             "snapshot" => self.op_snapshot(params),
+            "compact_wal" => self.op_compact_wal(),
             "namespaces" => self.op_namespaces(),
             "compact" => self.op_compact(params),
             _ => return err_envelope(-32601, &format!("Unknown op: {op}")),
@@ -619,7 +693,7 @@ pub fn compact_json_params(
         enable_change_guard: enable_cg,
         enable_pointerize: enable_ptr,
     };
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let res = sense_compact(&turns, cfg, controller);
     let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
 
@@ -661,12 +735,32 @@ pub fn compact_json_params(
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Thread Pool & Listeners (Unix Domain Socket + Optional HTTP/1.1)
+// Zero-Busy-Wait `poll()` Multiplexer + Isolated Unix & HTTP Worker Pools
 // ---------------------------------------------------------------------------
 
-enum ConnJob {
-    Unix(UnixStream),
-    Http(TcpStream),
+struct HttpConn {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    last_active: Instant,
+}
+
+impl HttpConn {
+    fn from_stream(stream: TcpStream) -> Result<Self, std::io::Error> {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::with_capacity(8192, stream),
+            writer,
+            last_active: Instant::now(),
+        })
+    }
+
+    fn raw_fd(&self) -> i32 {
+        self.reader.get_ref().as_raw_fd()
+    }
 }
 
 pub fn run_daemon(
@@ -690,7 +784,10 @@ pub fn run_daemon(
         .map_err(|e| format!("failed to open daemon.lock: {e}"))?;
 
     if lock_file.try_lock().is_err() {
-        eprintln!("sense daemon already running for state_dir={}", cfg.state_dir.display());
+        eprintln!(
+            "sense daemon already running for state_dir={}",
+            cfg.state_dir.display()
+        );
         return Ok(());
     }
     let _ = lock_file.set_len(0);
@@ -706,14 +803,39 @@ pub fn run_daemon(
     let service = Arc::new(SenseService::new(&cfg, controller, encoder)?);
     install_shutdown_signals();
 
-    let unix_listener = UnixListener::bind(&cfg.socket_path)
-        .map_err(|e| format!("failed to bind unix socket {}: {e}", cfg.socket_path.display()))?;
-    let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o600));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let res = run_server_loop(
+        &cfg.socket_path,
+        cfg.http_addr.as_deref(),
+        cfg.workers,
+        cfg.flush_interval_ms,
+        Arc::clone(&service),
+        Arc::clone(&stop_flag),
+    );
+
+    let _ = fs::remove_file(&cfg.socket_path);
+    let _ = fs::remove_file(&pid_path);
+    let _ = lock_file.unlock();
+    res
+}
+
+/// Reusable server loop (called by `run_daemon` and directly by Rust integration tests).
+pub fn run_server_loop(
+    socket_path: &std::path::Path,
+    http_addr: Option<&str>,
+    workers: usize,
+    flush_interval_ms: u64,
+    service: Arc<SenseService>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let unix_listener = UnixListener::bind(socket_path)
+        .map_err(|e| format!("failed to bind unix socket {}: {e}", socket_path.display()))?;
+    let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
     unix_listener
         .set_nonblocking(true)
         .map_err(|e| format!("unix set_nonblocking failed: {e}"))?;
 
-    let http_listener = if let Some(ref addr) = cfg.http_addr {
+    let http_listener = if let Some(addr) = http_addr {
         let l = TcpListener::bind(addr).map_err(|e| format!("failed to bind http {addr}: {e}"))?;
         l.set_nonblocking(true)
             .map_err(|e| format!("tcp set_nonblocking failed: {e}"))?;
@@ -722,104 +844,246 @@ pub fn run_daemon(
         None
     };
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<ConnJob>();
-    let rx = Arc::new(Mutex::new(rx));
+    // Wakeup pipe so HTTP workers returning keep-alive connections wake `poll()` immediately!
+    let (wake_rd, wake_wr) =
+        UnixStream::pair().map_err(|e| format!("failed to create wakeup pipe: {e}"))?;
+    let _ = wake_rd.set_nonblocking(true);
+    let _ = wake_wr.set_nonblocking(true);
+    let wake_wr = Arc::new(Mutex::new(wake_wr));
 
-    // Fixed worker pool (prevents unbounded thread explosion under 10K-client bursts!)
-    let n_workers = cfg.workers.clamp(2, 64);
-    let mut worker_handles = Vec::with_capacity(n_workers);
-    for _ in 0..n_workers {
-        let rx_c = Arc::clone(&rx);
+    // Pool 1: Dedicated Unix-socket worker pool (HTTP load can NEVER starve Unix mcp/hook!)
+    let n_unix_workers = workers.clamp(4, 16);
+    let (unix_tx, unix_rx) = mpsc::channel::<UnixStream>();
+    let unix_rx = Arc::new(Mutex::new(unix_rx));
+    let mut all_workers = Vec::with_capacity(n_unix_workers + workers.clamp(4, 32));
+    for _ in 0..n_unix_workers {
+        let rx_c = Arc::clone(&unix_rx);
         let svc_c = Arc::clone(&service);
         let stop_c = Arc::clone(&stop_flag);
-        worker_handles.push(thread::spawn(move || {
+        all_workers.push(thread::spawn(move || {
             loop {
                 let job = {
-                    let Ok(guard) = rx_c.lock() else {
-                        break;
-                    };
-                    guard.recv()
+                    let Ok(g) = rx_c.lock() else { break };
+                    g.recv()
                 };
                 match job {
-                    Ok(ConnJob::Unix(stream)) => handle_unix_conn(stream, &svc_c, &stop_c),
-                    Ok(ConnJob::Http(stream)) => handle_http_conn(stream, &svc_c, &stop_c),
+                    Ok(stream) => handle_unix_conn(stream, &svc_c, &stop_c),
                     Err(_) => break,
                 }
             }
         }));
     }
 
-    // Background periodic dirty flush thread
-    let flush_stop = Arc::clone(&stop_flag);
-    let flush_svc = Arc::clone(&service);
-    let flush_ms = cfg.flush_interval_ms.max(100);
-    let flusher = thread::spawn(move || {
-        while !flush_stop.load(Ordering::Relaxed) && !shutdown_requested() {
-            thread::sleep(Duration::from_millis(flush_ms));
-            if flush_stop.load(Ordering::Relaxed) || shutdown_requested() {
-                break;
-            }
-            flush_svc.manager.flush_dirty();
-        }
-    });
+    // Pool 2: Dedicated HTTP worker pool (handles 1 request per turn, then parks idle keep-alive on `poll()`!)
+    let n_http_workers = workers.clamp(4, 32);
+    let (http_tx, http_rx) = mpsc::channel::<HttpConn>();
+    let http_rx = Arc::new(Mutex::new(http_rx));
+    let (park_tx, park_rx) = mpsc::channel::<HttpConn>();
+    let active_http_conns = Arc::new(AtomicUsize::new(0));
 
-    // Main accept loop (non-blocking poll so SIGTERM/SIGINT exits within <= 50ms)
-    while !shutdown_requested() {
-        let mut accepted_any = false;
-
-        loop {
-            match unix_listener.accept() {
-                Ok((stream, _)) => {
-                    accepted_any = true;
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                    if tx.send(ConnJob::Unix(stream)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-
-        if let Some(ref hl) = http_listener {
+    for _ in 0..n_http_workers {
+        let rx_c = Arc::clone(&http_rx);
+        let svc_c = Arc::clone(&service);
+        let stop_c = Arc::clone(&stop_flag);
+        let park_c = park_tx.clone();
+        let wake_c = Arc::clone(&wake_wr);
+        let active_c = Arc::clone(&active_http_conns);
+        all_workers.push(thread::spawn(move || {
             loop {
-                match hl.accept() {
-                    Ok((stream, _)) => {
-                        accepted_any = true;
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                        if tx.send(ConnJob::Http(stream)).is_err() {
+                let job = {
+                    let Ok(g) = rx_c.lock() else { break };
+                    g.recv()
+                };
+                let Ok(mut conn) = job else { break };
+                // Process ready request(s) while bytes are already buffered, then park on `poll()`!
+                loop {
+                    let allow_ka = active_c.load(Ordering::Relaxed) < MAX_HTTP_CONNS;
+                    match handle_single_http_request(&mut conn, &svc_c, &stop_c, allow_ka) {
+                        HttpTurn::KeepAlive => {
+                            if !conn.reader.buffer().is_empty()
+                                && !stop_c.load(Ordering::Relaxed)
+                                && !shutdown_requested()
+                            {
+                                continue;
+                            }
+                            conn.last_active = Instant::now();
+                            if park_c.send(conn).is_ok() {
+                                if let Ok(mut w) = wake_c.lock() {
+                                    let _ = w.write_all(&[1u8]);
+                                }
+                            } else {
+                                active_c.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        HttpTurn::Close => {
+                            active_c.fetch_sub(1, Ordering::Relaxed);
                             break;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    drop(park_tx);
+
+    // Main zero-busy-wait POSIX `poll()` event loop:
+    // Watches [unix_listener, wake_rd, optional tcp_listener, parked idle HTTP keep-alive conns...]
+    // Also drives periodic `flush_dirty()` and automatic WAL compaction with ~0.0% idle CPU!
+    let mut parked: Vec<HttpConn> = Vec::with_capacity(MAX_HTTP_CONNS);
+    let mut poll_buf: Vec<PollFd> = Vec::with_capacity(MAX_HTTP_CONNS + 4);
+    let flush_period = Duration::from_millis(flush_interval_ms.max(100));
+    let mut last_flush = Instant::now();
+    let keepalive_idle = Duration::from_millis(HTTP_KEEPALIVE_IDLE_MS);
+    let mut wake_drain = [0u8; 64];
+
+    while !stop_flag.load(Ordering::Relaxed) && !shutdown_requested() {
+        // Drain newly returned idle keep-alive connections
+        while let Ok(conn) = park_rx.try_recv() {
+            if parked.len() < MAX_HTTP_CONNS {
+                parked.push(conn);
+            } else {
+                active_http_conns.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        // Evict expired idle keep-alive connections
+        let now = Instant::now();
+        let mut idx = 0usize;
+        while idx < parked.len() {
+            if now.duration_since(parked[idx].last_active) >= keepalive_idle {
+                parked.swap_remove(idx);
+                active_http_conns.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                idx += 1;
+            }
+        }
+
+        poll_buf.clear();
+        poll_buf.push(PollFd {
+            fd: unix_listener.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        poll_buf.push(PollFd {
+            fd: wake_rd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        let http_slot = if let Some(ref hl) = http_listener {
+            let slot = poll_buf.len();
+            poll_buf.push(PollFd {
+                fd: hl.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        let parked_base = poll_buf.len();
+        for c in &parked {
+            poll_buf.push(PollFd {
+                fd: c.raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+
+        // Sleep inside kernel up to 150ms (<= 0.1% idle CPU, instant wakeup on any socket event!)
+        let rc = poll_fds(&mut poll_buf, 150);
+
+        if rc > 0 {
+            // 1. Drain wakeup pipe
+            if (poll_buf[1].revents & POLLIN) != 0 {
+                let mut r_ref = &wake_rd;
+                while r_ref.read(&mut wake_drain).is_ok_and(|n| n > 0) {}
+            }
+
+            // 2. Accept all ready Unix connections
+            if (poll_buf[0].revents & POLLIN) != 0 {
+                loop {
+                    match unix_listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                            let _ = unix_tx.send(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // 3. Accept all ready HTTP connections
+            if let Some(slot) = http_slot
+                && (poll_buf[slot].revents & POLLIN) != 0
+                && let Some(ref hl) = http_listener
+            {
+                loop {
+                    match hl.accept() {
+                        Ok((stream, _)) => {
+                            if let Ok(conn) = HttpConn::from_stream(stream) {
+                                // Always serve even under burst; if parked is full, evict oldest idle conn!
+                                if active_http_conns.load(Ordering::Relaxed) >= MAX_HTTP_CONNS
+                                    && let Some((oldest_i, _)) = parked
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|(_, c)| c.last_active)
+                                {
+                                    parked.swap_remove(oldest_i);
+                                    active_http_conns.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                active_http_conns.fetch_add(1, Ordering::Relaxed);
+                                if http_tx.send(conn).is_err() {
+                                    active_http_conns.fetch_sub(1, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // 4. Wake ready parked HTTP keep-alive connections (iterate backwards for safe swap_remove)
+            let mut p_idx = parked.len();
+            while p_idx > 0 {
+                p_idx -= 1;
+                let rev = poll_buf
+                    .get(parked_base + p_idx)
+                    .map_or(0, |pf| pf.revents);
+                if rev == 0 {
+                    continue;
+                }
+                let conn = parked.swap_remove(p_idx);
+                let is_dead = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (rev & POLLIN) == 0;
+                if is_dead || http_tx.send(conn).is_err() {
+                    active_http_conns.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         }
 
-        if !accepted_any {
-            thread::sleep(Duration::from_micros(250));
+        // Periodic background dirty snapshot flush + automatic SWAL v1 compaction
+        if last_flush.elapsed() >= flush_period {
+            service.manager.flush_dirty();
+            let _ = service.manager.maybe_compact_wal();
+            last_flush = Instant::now();
         }
     }
 
-    // Graceful shutdown: stop flusher, close worker channel, flush all dirty tenants + WAL!
+    // Graceful shutdown: close channels, drop parked sockets, join workers, flush dirty state!
     stop_flag.store(true, Ordering::SeqCst);
-    drop(tx);
-    for h in worker_handles {
+    parked.clear();
+    drop(unix_tx);
+    drop(http_tx);
+    for h in all_workers {
         let _ = h.join();
     }
-    let _ = flusher.join();
     service.manager.flush_dirty();
-
-    let _ = fs::remove_file(&cfg.socket_path);
-    let _ = fs::remove_file(&pid_path);
-    let _ = lock_file.unlock();
+    let _ = service.manager.maybe_compact_wal();
     Ok(())
 }
 
@@ -836,7 +1100,11 @@ fn handle_unix_conn(stream: UnixStream, service: &SenseService, stop_flag: &Atom
             break;
         }
         line.clear();
-        let n = match reader.by_ref().take((MAX_UNIX_REQ_BYTES + 1) as u64).read_line(&mut line) {
+        let n = match reader
+            .by_ref()
+            .take((MAX_UNIX_REQ_BYTES + 1) as u64)
+            .read_line(&mut line)
+        {
             Ok(n) => n,
             Err(e)
                 if matches!(
@@ -870,145 +1138,325 @@ fn handle_unix_conn(stream: UnixStream, service: &SenseService, stop_flag: &Atom
     }
 }
 
-fn handle_http_conn(mut stream: TcpStream, service: &SenseService, stop_flag: &AtomicBool) {
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
+enum LineOutcome {
+    Line(String),
+    TooLong,
+    Eof,
+    Error,
+}
 
-    // Support unlimited HTTP/1.1 keep-alive requests per connection with fast shutdown polling!
+fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    stop_flag: &AtomicBool,
+    deadline: Instant,
+) -> LineOutcome {
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
     loop {
-        if stop_flag.load(Ordering::Relaxed) || shutdown_requested() {
-            break;
+        if stop_flag.load(Ordering::Relaxed) || shutdown_requested() || Instant::now() >= deadline {
+            return LineOutcome::Error;
         }
-        let mut req_line = String::new();
-        match reader.read_line(&mut req_line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                if req_line.is_empty() {
-                    continue;
-                }
-                break;
-            }
-            Err(_) => break,
-        }
-        let trimmed = req_line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let target = parts.next().unwrap_or("");
-        let version = parts.next().unwrap_or("HTTP/1.1");
-        let mut keep_alive = version != "HTTP/1.0";
-
-        let mut content_len = 0usize;
-        let mut auth_header: Option<String> = None;
-        let mut hdr_bytes = req_line.len();
-        let mut hdr_too_big = false;
-        let mut hdr_line = String::new();
-
-        loop {
-            hdr_line.clear();
-            match reader.read_line(&mut hdr_line) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    hdr_bytes += n;
-                    if hdr_bytes > MAX_HTTP_HEADER_BYTES {
-                        hdr_too_big = true;
-                        break;
-                    }
-                    let h = hdr_line.trim_end_matches(['\r', '\n']);
-                    if h.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':') {
-                        let kl = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        if kl == "content-length" {
-                            if let Ok(cl) = val.parse::<usize>() {
-                                content_len = cl;
-                            }
-                        } else if kl == "authorization" {
-                            auth_header = Some(val.to_string());
-                        } else if kl == "connection" {
-                            if val.eq_ignore_ascii_case("close") {
-                                keep_alive = false;
-                            } else if val.eq_ignore_ascii_case("keep-alive") {
-                                keep_alive = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if hdr_too_big {
-            let _ = write_http_json(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                &err_json("headers too large"),
-                false,
-            );
-            break;
-        }
-        if content_len > MAX_HTTP_BODY_BYTES {
-            let _ = write_http_json(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                &err_json("body exceeds 2 MiB limit"),
-                false,
-            );
-            break;
-        }
-
-        let mut body = vec![0u8; content_len];
-        if content_len > 0 && reader.read_exact(&mut body).is_err() {
-            break;
-        }
-
-        let (path, query_str) = match target.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (target, None),
-        };
-
-        // Constant-time Bearer auth for `/v1/*` when `--api-key` is configured
-        if path.starts_with("/v1/")
-            && let Some(ref expected) = service.api_key
-        {
-            let ok = auth_header
-                .as_deref()
-                .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-                .is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes()));
-            if !ok {
-                let _ = write_http_json(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    &err_json("invalid or missing Bearer token"),
-                    keep_alive,
-                );
-                if !keep_alive {
-                    break;
-                }
                 continue;
             }
+            Err(_) => return LineOutcome::Error,
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return LineOutcome::Eof;
+            }
+            return match String::from_utf8(buf) {
+                Ok(s) => LineOutcome::Line(s),
+                Err(_) => LineOutcome::Error,
+            };
         }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return LineOutcome::TooLong;
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return match String::from_utf8(buf) {
+                Ok(s) => LineOutcome::Line(s),
+                Err(_) => LineOutcome::Error,
+            };
+        }
+        let n = avail.len();
+        if buf.len() + n > max_bytes {
+            reader.consume(n);
+            return LineOutcome::TooLong;
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
 
-        let (status_code, status_text, resp_val) = route_http(service, method, path, query_str, &body);
-        if write_http_json(&mut stream, status_code, status_text, &resp_val, keep_alive).is_err()
-            || !keep_alive
-        {
-            break;
+fn read_exact_bounded(
+    reader: &mut BufReader<TcpStream>,
+    len: usize,
+    stop_flag: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, &'static str> {
+    let mut body = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        if stop_flag.load(Ordering::Relaxed) || shutdown_requested() {
+            return Err("server shutting down");
         }
+        if Instant::now() >= deadline {
+            return Err("body read deadline exceeded");
+        }
+        match reader.read(&mut body[filled..]) {
+            Ok(0) => return Err("unexpected EOF while reading body"),
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("socket read error"),
+        }
+    }
+    Ok(body)
+}
+
+enum HttpTurn {
+    KeepAlive,
+    Close,
+}
+
+fn handle_single_http_request(
+    conn: &mut HttpConn,
+    service: &SenseService,
+    stop_flag: &AtomicBool,
+    allow_keepalive: bool,
+) -> HttpTurn {
+    let hdr_deadline = Instant::now() + Duration::from_secs(5);
+    let req_line = match read_line_bounded(
+        &mut conn.reader,
+        MAX_HTTP_REQ_LINE_BYTES,
+        stop_flag,
+        hdr_deadline,
+    ) {
+        LineOutcome::Line(s) => s,
+        LineOutcome::TooLong => {
+            let _ = write_http_json(
+                &mut conn.writer,
+                431,
+                "Request Header Fields Too Large",
+                &err_json("request line exceeds 8 KiB limit"),
+                false,
+            );
+            return HttpTurn::Close;
+        }
+        LineOutcome::Eof | LineOutcome::Error => return HttpTurn::Close,
+    };
+
+    let trimmed = req_line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return if allow_keepalive {
+            HttpTurn::KeepAlive
+        } else {
+            HttpTurn::Close
+        };
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let Some(method) = parts.next() else {
+        let _ = write_http_json(
+            &mut conn.writer,
+            400,
+            "Bad Request",
+            &err_json("missing HTTP method"),
+            false,
+        );
+        return HttpTurn::Close;
+    };
+    let Some(target) = parts.next() else {
+        let _ = write_http_json(
+            &mut conn.writer,
+            400,
+            "Bad Request",
+            &err_json("missing HTTP target"),
+            false,
+        );
+        return HttpTurn::Close;
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let mut keep_alive = allow_keepalive && version != "HTTP/1.0";
+
+    let mut content_len = 0usize;
+    let mut auth_header: Option<String> = None;
+    let mut hdr_bytes = req_line.len();
+    let mut hdr_count = 0usize;
+
+    loop {
+        match read_line_bounded(
+            &mut conn.reader,
+            MAX_HTTP_HEADER_LINE_BYTES,
+            stop_flag,
+            hdr_deadline,
+        ) {
+            LineOutcome::TooLong => {
+                let _ = write_http_json(
+                    &mut conn.writer,
+                    431,
+                    "Request Header Fields Too Large",
+                    &err_json("header line exceeds 8 KiB limit"),
+                    false,
+                );
+                return HttpTurn::Close;
+            }
+            LineOutcome::Eof | LineOutcome::Error => return HttpTurn::Close,
+            LineOutcome::Line(hdr_line) => {
+                hdr_bytes += hdr_line.len();
+                if hdr_bytes > MAX_HTTP_HEADERS_TOTAL_BYTES {
+                    let _ = write_http_json(
+                        &mut conn.writer,
+                        431,
+                        "Request Header Fields Too Large",
+                        &err_json("total headers exceed 32 KiB limit"),
+                        false,
+                    );
+                    return HttpTurn::Close;
+                }
+                let h = hdr_line.trim_end_matches(['\r', '\n']);
+                if h.is_empty() {
+                    break;
+                }
+                hdr_count += 1;
+                if hdr_count > MAX_HTTP_HEADER_COUNT {
+                    let _ = write_http_json(
+                        &mut conn.writer,
+                        431,
+                        "Request Header Fields Too Large",
+                        &err_json("header count exceeds 64 limit"),
+                        false,
+                    );
+                    return HttpTurn::Close;
+                }
+                let Some((k, v)) = h.split_once(':') else {
+                    let _ = write_http_json(
+                        &mut conn.writer,
+                        400,
+                        "Bad Request",
+                        &err_json("malformed HTTP header"),
+                        false,
+                    );
+                    return HttpTurn::Close;
+                };
+                let kl = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if kl == "content-length" {
+                    match val.parse::<usize>() {
+                        Ok(cl) => content_len = cl,
+                        Err(_) => {
+                            let _ = write_http_json(
+                                &mut conn.writer,
+                                400,
+                                "Bad Request",
+                                &err_json("invalid Content-Length header"),
+                                false,
+                            );
+                            return HttpTurn::Close;
+                        }
+                    }
+                } else if kl == "authorization" {
+                    auth_header = Some(val.to_string());
+                } else if kl == "connection" {
+                    if val.eq_ignore_ascii_case("close") {
+                        keep_alive = false;
+                    } else if val.eq_ignore_ascii_case("keep-alive") && allow_keepalive {
+                        keep_alive = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if content_len > MAX_HTTP_BODY_BYTES {
+        let _ = write_http_json(
+            &mut conn.writer,
+            413,
+            "Payload Too Large",
+            &err_json("body exceeds 2 MiB limit"),
+            false,
+        );
+        return HttpTurn::Close;
+    }
+
+    let body = if content_len > 0 {
+        let body_deadline = Instant::now() + Duration::from_secs(HTTP_BODY_DEADLINE_SECS);
+        match read_exact_bounded(&mut conn.reader, content_len, stop_flag, body_deadline) {
+            Ok(b) => b,
+            Err(msg) => {
+                let _ = write_http_json(
+                    &mut conn.writer,
+                    408,
+                    "Request Timeout",
+                    &err_json(msg),
+                    false,
+                );
+                return HttpTurn::Close;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+
+    // Constant-time Bearer auth for `/v1/*` when `--api-key` is configured (`/health` stays open)
+    if path.starts_with("/v1/")
+        && let Some(ref expected) = service.api_key
+    {
+        let ok = auth_header
+            .as_deref()
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
+            .is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes()));
+        if !ok {
+            let _ = write_http_json(
+                &mut conn.writer,
+                401,
+                "Unauthorized",
+                &err_json("invalid or missing Bearer token"),
+                keep_alive,
+            );
+            return if keep_alive {
+                HttpTurn::KeepAlive
+            } else {
+                HttpTurn::Close
+            };
+        }
+    }
+
+    let (status_code, status_text, resp_val) =
+        route_http(service, method, path, query_str, &body);
+    if write_http_json(&mut conn.writer, status_code, status_text, &resp_val, keep_alive).is_err() {
+        return HttpTurn::Close;
+    }
+    if keep_alive {
+        HttpTurn::KeepAlive
+    } else {
+        HttpTurn::Close
     }
 }
 
@@ -1036,6 +1484,30 @@ fn route_http(
             Ok(v) => (200, "OK", v),
             Err(e) => (400, "Bad Request", err_json(&e)),
         },
+        ("POST", "/v1/delete") => match parse_body().and_then(|p| service.op_delete(&p)) {
+            Ok(v) => (200, "OK", v),
+            Err(e) => (400, "Bad Request", err_json(&e)),
+        },
+        ("DELETE", "/v1/fact") => {
+            let mut params = JsonVal::Obj(Vec::new());
+            if let Some(qs) = query_str {
+                for pair in qs.split('&') {
+                    if let Some((k, v)) = pair.split_once('=')
+                        && !v.is_empty()
+                    {
+                        if k == "namespace" {
+                            params.obj_set("namespace", JsonVal::Str(url_decode_lossy(v)));
+                        } else if k == "fact_id" {
+                            params.obj_set("fact_id", JsonVal::Str(url_decode_lossy(v)));
+                        }
+                    }
+                }
+            }
+            match service.op_delete(&params) {
+                Ok(v) => (200, "OK", v),
+                Err(e) => (400, "Bad Request", err_json(&e)),
+            }
+        }
         ("POST", "/v1/query") => match parse_body().and_then(|p| service.op_query(&p)) {
             Ok(v) => (200, "OK", v),
             Err(e) => (400, "Bad Request", err_json(&e)),
@@ -1043,6 +1515,10 @@ fn route_http(
         ("POST", "/v1/compact") => match parse_body().and_then(|p| service.op_compact(&p)) {
             Ok(v) => (200, "OK", v),
             Err(e) => (400, "Bad Request", err_json(&e)),
+        },
+        ("POST", "/v1/compact_wal") => match service.op_compact_wal() {
+            Ok(v) => (200, "OK", v),
+            Err(e) => (500, "Internal Server Error", err_json(&e)),
         },
         ("GET", "/v1/stats") => {
             let mut params = JsonVal::Obj(Vec::new());
@@ -1069,7 +1545,11 @@ fn route_http(
             Ok(v) => (200, "OK", v),
             Err(e) => (400, "Bad Request", err_json(&e)),
         },
-        _ => (404, "Not Found", err_json(&format!("route not found: {method} {path}"))),
+        _ => (
+            404,
+            "Not Found",
+            err_json(&format!("route not found: {method} {path}")),
+        ),
     }
 }
 
@@ -1091,7 +1571,6 @@ fn write_http_json(
     stream.flush()
 }
 
-/// Constant-time byte-slice comparison for Bearer token verification.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     let n = a.len().min(b.len());
@@ -1122,6 +1601,18 @@ fn url_decode_lossy(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_tags(v: Option<&JsonVal>) -> Vec<String> {
+    let Some(arr) = v.and_then(JsonVal::as_arr) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(JsonVal::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(16)
+        .collect()
 }
 
 fn err_json(msg: &str) -> JsonVal {
@@ -1207,6 +1698,10 @@ fn hit_to_json(h: &ResolvedHit) -> JsonVal {
                 None => JsonVal::Null,
             },
         ),
+        (
+            "tags".into(),
+            JsonVal::Arr(h.tags.iter().cloned().map(JsonVal::Str).collect()),
+        ),
     ])
 }
 
@@ -1230,12 +1725,7 @@ fn round6(x: f64) -> f64 {
     (x * 1_000_000.0).round() / 1_000_000.0
 }
 
+/// Real current process RSS in MiB without spawning any external process.
 pub fn current_rss_mb() -> f64 {
-    let pid = std::process::id().to_string();
-    let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() else {
-        return 0.0;
-    };
-    let s = String::from_utf8_lossy(&out.stdout);
-    let kb: f64 = s.trim().parse().unwrap_or(0.0);
-    round2(kb / 1024.0)
+    current_rss_mb_native()
 }

@@ -81,7 +81,7 @@ fn detect_namespace_from_cwd(cwd: &Path) -> String {
 }
 
 fn locate_default_daemon_paths() -> (String, PathBuf) {
-    // Resolve relative to executable (`.../sense/rust/target/release/sense-cli` -> `.../sense/`)
+    // Resolve relative to executable (`.../sense/target/release/sense-cli` -> `.../sense/`)
     let exe_root = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))

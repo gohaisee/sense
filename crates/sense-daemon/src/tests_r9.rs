@@ -1,0 +1,568 @@
+//! Hardening integration and regression test suite for `sense-daemon`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::encoder::NativeEncoder;
+use crate::json::{JsonVal, parse_json};
+use crate::server::{DaemonConfig, SenseService, current_rss_mb, run_server_loop};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = std::env::temp_dir().join(format!("sense_r9_{tag}_{nanos}"));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn find_sense_binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let target_dir = exe.parent().and_then(Path::parent).unwrap();
+    let cand = target_dir.join("sense");
+    if cand.exists() {
+        return cand;
+    }
+    PathBuf::from("target/release/sense")
+}
+
+struct TestServer {
+    state_dir: PathBuf,
+    sock_path: PathBuf,
+    port: u16,
+    service: Arc<SenseService>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start(tag: &str, api_key: Option<&str>, max_hot: usize) -> Self {
+        let state_dir = tmp_dir(tag);
+        let sock_path = state_dir.join("s.sock");
+        let port = free_port();
+        let addr = format!("127.0.0.1:{port}");
+        let cfg = DaemonConfig {
+            state_dir: state_dir.clone(),
+            socket_path: sock_path.clone(),
+            http_addr: Some(addr.clone()),
+            api_key: api_key.map(String::from),
+            budget_bytes: 16384,
+            d_k: 128,
+            max_hot_namespaces: max_hot,
+            flush_interval_ms: 500,
+            workers: 8,
+            sync_wal_on_write: false,
+            online_adapt: false,
+        };
+        let svc = Arc::new(SenseService::new(&cfg, None, NativeEncoder::byo(128)).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let svc_c = Arc::clone(&svc);
+        let stop_c = Arc::clone(&stop);
+        let sock_c = sock_path.clone();
+        let handle = thread::spawn(move || {
+            let _ = run_server_loop(&sock_c, Some(&addr), 8, 500, svc_c, stop_c);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() && sock_path.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        Self {
+            state_dir,
+            sock_path,
+            port,
+            service: svc,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+fn http_raw(port: u16, raw_req: &[u8]) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw_req).unwrap();
+    s.flush().unwrap();
+    let mut r = BufReader::new(s);
+    let mut status_line = String::new();
+    r.read_line(&mut status_line).unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut content_len = 0usize;
+    loop {
+        let mut h = String::new();
+        let n = r.read_line(&mut h).unwrap();
+        if n == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        r.read_exact(&mut body).unwrap();
+    }
+    (code, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn http_req(port: u16, method: &str, path: &str, body: Option<&str>, token: Option<&str>) -> (u16, String) {
+    let b = body.unwrap_or("");
+    let auth = match token {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+        b.len()
+    );
+    http_raw(port, req.as_bytes())
+}
+
+#[test]
+fn test_01_32_idle_keepalive_no_http_or_unix_starvation() {
+    let srv = TestServer::start("ka32", None, 16);
+
+    // Open 32 concurrent idle HTTP/1.1 Keep-Alive connections (4x worker pool size!)
+    let mut idle_conns = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = s.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+        idle_conns.push(s);
+    }
+
+    // 33rd HTTP request MUST succeed quickly without starvation!
+    let t0 = Instant::now();
+    let (code, body) = http_req(srv.port, "GET", "/health", None, None);
+    assert_eq!(code, 200);
+    assert!(body.contains("\"ok\":true"));
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    // Local Unix socket MUST also respond immediately!
+    let mut us = UnixStream::connect(&srv.sock_path).unwrap();
+    us.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    us.write_all(b"{\"op\":\"health\",\"params\":{}}\n").unwrap();
+    let mut u_line = String::new();
+    BufReader::new(us).read_line(&mut u_line).unwrap();
+    assert!(u_line.contains("\"ok\":true"));
+
+    drop(idle_conns);
+}
+
+#[test]
+fn test_02_oversized_100kb_request_line_and_header_rejected_431() {
+    let srv = TestServer::start("hdr431", None, 16);
+
+    // 1) 100 KB request-line with NO newline
+    let giant_req_line = vec![b'A'; 100_000];
+    let (code1, _) = http_raw(srv.port, &giant_req_line);
+    assert_eq!(code1, 431);
+
+    // 2) Valid request-line + 100 KB single header without newline
+    let mut giant_hdr = b"GET /health HTTP/1.1\r\nX-Evil: ".to_vec();
+    giant_hdr.extend(std::iter::repeat_n(b'B', 100_000));
+    let (code2, _) = http_raw(srv.port, &giant_hdr);
+    assert_eq!(code2, 431);
+
+    // Server must remain completely healthy afterwards
+    let (code_ok, _) = http_req(srv.port, "GET", "/health", None, None);
+    assert_eq!(code_ok, 200);
+}
+
+#[test]
+fn test_03_slow_chunked_550kb_json_over_400ms_succeeds_200() {
+    let srv = TestServer::start("slow550k", None, 16);
+
+    let big_text = "x".repeat(550_000);
+    let body = format!(
+        "{{\"namespace\":\"big_ns\",\"fact_id\":\"big_1\",\"text\":\"{big_text}\",\"recoverability\":\"irreversible\"}}"
+    );
+    let header = format!(
+        "POST /v1/write HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+
+    let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(header.as_bytes()).unwrap();
+    s.flush().unwrap();
+
+    // Drip-feed > 550 KB across 20 chunks over ~400 ms (20ms/chunk)
+    let bytes = body.as_bytes();
+    let chunk_sz = bytes.len() / 20 + 1;
+    for chunk in bytes.chunks(chunk_sz) {
+        s.write_all(chunk).unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {}", &resp[..resp.len().min(200)]);
+    assert!(resp.contains("\"fact_id\":\"big_1\""));
+}
+
+#[test]
+fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
+    let srv = TestServer::start("auth", Some("super_secret_key_101"), 16);
+
+    let (c_health, _) = http_req(srv.port, "GET", "/health", None, None);
+    assert_eq!(c_health, 200);
+
+    let (c_missing, _) = http_req(srv.port, "GET", "/v1/stats", None, None);
+    assert_eq!(c_missing, 401);
+
+    let (c_wrong, _) = http_req(srv.port, "GET", "/v1/stats", None, Some("wrong_key"));
+    assert_eq!(c_wrong, 401);
+
+    let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
+    assert_eq!(c_valid, 200);
+    assert!(body.contains("\"version\":\"1.1.0\""));
+}
+
+#[test]
+fn test_05_sigkill_5ms_after_20_irreversible_writes_100pct_recovery() {
+    let bin = find_sense_binary();
+    assert!(bin.exists(), "sense release binary not built at {}", bin.display());
+
+    let state_dir = tmp_dir("sigkill_irrev");
+    let port1 = free_port();
+    let mut child = Command::new(&bin)
+        .args([
+            "daemon",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--http-addr",
+            &format!("127.0.0.1:{port1}"),
+            "--encoder-mode",
+            "byo",
+            "--sync-wal",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port1)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Write 20 irreversible facts and IMMEDIATELY SIGKILL (well before 500ms flush!)
+    for i in 0..20usize {
+        let payload = format!(
+            "{{\"namespace\":\"kill_ns\",\"fact_id\":\"irr_{i}\",\"text\":\"Irreversible rule SIGKILL_R9_{i:02}\",\"recoverability\":\"irreversible\"}}"
+        );
+        let (code, _) = http_req(port1, "POST", "/v1/write", Some(&payload), None);
+        assert_eq!(code, 200);
+    }
+    let _ = child.kill(); // SIGKILL!
+    let _ = child.wait();
+
+    // Restart fresh daemon on the SAME state_dir and verify 20/20 facts recovered!
+    let port2 = free_port();
+    let mut child2 = Command::new(&bin)
+        .args([
+            "daemon",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--http-addr",
+            &format!("127.0.0.1:{port2}"),
+            "--encoder-mode",
+            "byo",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        if TcpStream::connect(("127.0.0.1", port2)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut recovered = 0usize;
+    for i in 0..20usize {
+        let q = format!(
+            "{{\"namespace\":\"kill_ns\",\"query\":\"SIGKILL_R9_{i:02}\",\"include_global\":false,\"top_k\":5}}"
+        );
+        let (code, body) = http_req(port2, "POST", "/v1/query", Some(&q), None);
+        assert_eq!(code, 200);
+        if body.contains(&format!("\"fact_id\":\"irr_{i}\"")) {
+            recovered += 1;
+        }
+    }
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = fs::remove_dir_all(&state_dir);
+    assert_eq!(recovered, 20, "expected 20/20 irreversible facts recovered after SIGKILL");
+}
+
+#[test]
+fn test_06_toctou_16_threads_evict_reload_via_service() {
+    let srv = TestServer::start("toctou_svc", None, 4);
+    let mut joins = Vec::new();
+    for tid in 0..16usize {
+        let svc = Arc::clone(&srv.service);
+        joins.push(thread::spawn(move || {
+            for iter in 0..48usize {
+                let ns = format!("svc_ns_{:02}", (tid * 5 + iter) % 24);
+                let fid = format!("f_{tid}_{iter}");
+                let params = JsonVal::Obj(vec![
+                    ("namespace".into(), JsonVal::Str(ns.clone())),
+                    ("fact_id".into(), JsonVal::Str(fid.clone())),
+                    ("text".into(), JsonVal::Str(format!("Rule {fid} token TOK_{tid}_{iter}"))),
+                    ("recoverability".into(), JsonVal::Str("irreversible".into())),
+                ]);
+                assert!(svc.op_write(&params).is_ok());
+            }
+        }));
+    }
+    for j in joins {
+        j.join().unwrap();
+    }
+    let mut sum_steps = 0u64;
+    for ns_i in 0..24usize {
+        let ns = format!("svc_ns_{ns_i:02}");
+        let (_, meta) = srv.service.manager.namespace_stats(&ns).unwrap();
+        assert_eq!(meta.step, 32, "expected exact 32 writes in {ns}");
+        sum_steps += meta.step;
+    }
+    assert_eq!(sum_steps, 16 * 48);
+}
+
+#[test]
+fn test_07_idle_cpu_under_10ms_over_2s() {
+    let bin = find_sense_binary();
+    assert!(bin.exists(), "sense release binary not built at {}", bin.display());
+
+    let state_dir = tmp_dir("idle_cpu");
+    let port = free_port();
+    let mut child = Command::new(&bin)
+        .args([
+            "daemon",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--http-addr",
+            &format!("127.0.0.1:{port}"),
+            "--encoder-mode",
+            "byo",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let pid_str = child.id().to_string();
+    let read_cpu_ms = || -> f64 {
+        let out = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid_str])
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).trim().replace(',', ".");
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() == 2 {
+            let mins: f64 = parts[0].parse().unwrap_or(0.0);
+            let secs: f64 = parts[1].parse().unwrap_or(0.0);
+            (mins * 60.0 + secs) * 1000.0
+        } else if parts.len() == 3 {
+            let hrs: f64 = parts[0].parse().unwrap_or(0.0);
+            let mins: f64 = parts[1].parse().unwrap_or(0.0);
+            let secs: f64 = parts[2].parse().unwrap_or(0.0);
+            (hrs * 3600.0 + mins * 60.0 + secs) * 1000.0
+        } else {
+            0.0
+        }
+    };
+
+    thread::sleep(Duration::from_millis(300));
+    let c0 = read_cpu_ms();
+    thread::sleep(Duration::from_secs(2));
+    let c1 = read_cpu_ms();
+    let delta_ms = (c1 - c0).max(0.0);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&state_dir);
+
+    assert!(
+        delta_ms < 10.0,
+        "daemon idle CPU over 2s too high: {delta_ms:.2} ms (limit < 10 ms)"
+    );
+}
+
+#[test]
+fn test_08_current_rss_mb_positive_without_external_process() {
+    let t0 = Instant::now();
+    let mut rss = 0.0;
+    for _ in 0..50 {
+        rss = current_rss_mb();
+    }
+    let elapsed = t0.elapsed();
+    assert!(rss > 0.5, "expected positive RSS in MiB, got {rss}");
+    // 50 calls to native mach_task_basic_info / /proc/self/status must take < 20ms (ps fork would take > 250ms!)
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "50 RSS reads took {:?}, looks like external fork",
+        elapsed
+    );
+}
+
+#[test]
+fn test_09_wal_auto_compaction_2500_overwrites_2x_shrink() {
+    let srv = TestServer::start("wal_compact", None, 16);
+
+    for i in 0..2500usize {
+        let fid = format!("k_{}", i % 10);
+        let params = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("cmp_ns".into())),
+            ("fact_id".into(), JsonVal::Str(fid)),
+            (
+                "text".into(),
+                JsonVal::Str(format!(
+                    "Recoverable config entry iteration {i} with padding_0123456789_abcdefghij"
+                )),
+            ),
+            ("recoverability".into(), JsonVal::Str("cheap".into())),
+        ]);
+        srv.service.op_write(&params).unwrap();
+    }
+    srv.service.manager.flush_dirty();
+
+    let pre = srv.service.manager.manager_stats().unwrap().wal;
+    let compacted = srv.service.manager.maybe_compact_wal().unwrap();
+    assert!(compacted.is_some(), "expected auto-compaction to trigger after 2500 overwrites");
+    let post = compacted.unwrap();
+    assert!(
+        post.file_bytes * 2 < pre.file_bytes,
+        "expected >= 2x WAL shrink: pre={} post={}",
+        pre.file_bytes,
+        post.file_bytes
+    );
+    assert_eq!(post.live_entries, 10);
+
+    // All 10 live facts remain readable
+    for idx in 0..10usize {
+        let q = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("cmp_ns".into())),
+            ("query".into(), JsonVal::Str(format!("iteration {}", 2490 + idx))),
+            ("include_global".into(), JsonVal::Bool(false)),
+            ("top_k".into(), JsonVal::Int(5)),
+        ]);
+        let r = srv.service.op_query(&q).unwrap();
+        let hits = r.obj_get("hits").and_then(JsonVal::as_arr).unwrap();
+        assert!(!hits.is_empty());
+    }
+}
+
+#[test]
+fn test_10_delete_http_and_tags_recall_and_byte_reclaim() {
+    let srv = TestServer::start("del_tags_http", None, 16);
+
+    let write_body = r#"{"namespace":"tag_ns","fact_id":"f_tag_1","text":"Database timeout is 15 seconds.","recoverability":"irreversible","tags":["zeta_tag_42","postgres"]}"#;
+    let (wc, wb) = http_req(srv.port, "POST", "/v1/write", Some(write_body), None);
+    assert_eq!(wc, 200);
+    let wj = parse_json(&wb).unwrap();
+    let used_before = wj.obj_get("used_bytes").and_then(JsonVal::as_i64).unwrap();
+    assert!(used_before > 8);
+
+    // Search strictly by tag!
+    let q_body = r#"{"namespace":"tag_ns","query":"zeta_tag_42","include_global":false,"top_k":3}"#;
+    let (qc, qb) = http_req(srv.port, "POST", "/v1/query", Some(q_body), None);
+    assert_eq!(qc, 200);
+    assert!(qb.contains("\"fact_id\":\"f_tag_1\""));
+    assert!(qb.contains("\"zeta_tag_42\""));
+
+    // Delete via DELETE /v1/fact?namespace=...&fact_id=...
+    let (dc, db) = http_req(
+        srv.port,
+        "DELETE",
+        "/v1/fact?namespace=tag_ns&fact_id=f_tag_1",
+        None,
+        None,
+    );
+    assert_eq!(dc, 200);
+    let dj = parse_json(&db).unwrap();
+    assert_eq!(dj.obj_get("deleted").and_then(JsonVal::as_bool), Some(true));
+    let used_after = dj.obj_get("used_bytes").and_then(JsonVal::as_i64).unwrap();
+    assert!(used_after < used_before);
+
+    // Query again -> MUST return ABSTAIN (0 hits)!
+    let (qc2, qb2) = http_req(srv.port, "POST", "/v1/query", Some(q_body), None);
+    assert_eq!(qc2, 200);
+    assert!(qb2.contains("\"status\":\"ABSTAIN\""));
+}
+
+#[test]
+fn test_11_http_payload_over_2mib_413_and_malformed_400() {
+    let srv = TestServer::start("fuzz_http", None, 16);
+
+    let big_cl = b"POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3145728\r\n\r\n";
+    let (c413, _) = http_raw(srv.port, big_cl);
+    assert_eq!(c413, 413);
+
+    let bad_hdr = b"GET /health HTTP/1.1\r\nBrokenHeaderWithoutColon\r\n\r\n";
+    let (c400_hdr, _) = http_raw(srv.port, bad_hdr);
+    assert_eq!(c400_hdr, 400);
+
+    let mut bad_utf8 = b"POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n".to_vec();
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
+    let (c400_utf8, _) = http_raw(srv.port, &bad_utf8);
+    assert_eq!(c400_utf8, 400);
+}
