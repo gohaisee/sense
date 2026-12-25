@@ -65,9 +65,12 @@ class TestV04Components(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines()]
-            self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "0.4.0")
+            self.assertEqual(lines[0]["result"]["serverInfo"]["version"], "0.7.0")
             tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-            self.assertEqual(tool_names, ["sense_write", "sense_query", "sense_stats", "sense_snapshot", "sense_namespaces"])
+            self.assertEqual(
+                tool_names,
+                ["sense_write", "sense_query", "sense_stats", "sense_snapshot", "sense_namespaces", "sense_compact"],
+            )
             self.assertEqual(lines[2]["error"]["code"], -32602)
 
 

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""Stdlib-only stdio JSON-RPC 2.0 MCP bridge for the shared sense daemon.
+"""sense-mcp-bridge (v0.4) - Ultra-Light Stdlib-Only Stdio JSON-RPC 2.0 MCP Bridge.
 
-Avoids importing numpy, onnxruntime, or torch so each agent window starts in < 40 ms
-with ~15-18 MB RSS. Lazily starts daemon.py if the Unix socket is unavailable and
-reconnects transparently after daemon restarts.
+Zero heavy imports (0 numpy, 0 onnxruntime, 0 torch, startup < 40 ms, RSS ~15 MB!).
+Lazily starts `sense_daemon.py` in background if the Unix socket is unavailable, and
+transparently reconnects & retries if the daemon restarts or is SIGKILLed.
+
+Exposed MCP Tools:
+  - `sense_write(text, fact_id?, namespace?, recoverability?, tags?)`
+  - `sense_query(query, namespace?, include_global=true, top_k=5)`
+  - `sense_stats(namespace?)`
+  - `sense_snapshot(namespace?)`
+  - `sense_namespaces()`
 """
 import argparse
 import fcntl
@@ -52,7 +59,7 @@ def detect_namespace_from_cwd(cwd: str | None = None) -> str:
 
 
 class DaemonRPCClient:
-    """Persistent Unix-socket client with lazy daemon startup and reconnect."""
+    """Persistent Unix-socket client with lazy daemon auto-start and automatic SIGKILL reconnect."""
 
     def __init__(
         self,
@@ -103,6 +110,7 @@ class DaemonRPCClient:
     def _ensure_daemon_running(self):
         if self._connect():
             return
+        # Coordinate concurrent lazy startups across 10+ windows via autostart.lock
         start_lock = self.state_dir / "autostart.lock"
         with open(start_lock, "w", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -167,29 +175,35 @@ class DaemonRPCClient:
 TOOLS_SCHEMA = [
     {
         "name": "sense_write",
-        "description": "Write a fact or invariant into sense 3-mode memory (LOCK / BitPointer / EVICT) under a per-namespace byte budget.",
+        "description": "Write a fact or invariant into SENSE v0.5 3-mode bi-temporal memory (LOCK / BitPointer / EVICT) under strict per-namespace byte budget.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Fact text (multilingual or code/domain text)"},
-                "fact_id": {"type": "string", "description": "Optional stable ID (re-writing updates in place with zero stale answers)"},
+                "text": {"type": "string", "description": "Fact text (RU, EN, or mixed code/domain text)"},
+                "fact_id": {"type": "string", "description": "Optional stable ID (overwriting updates in-place with zero stale leaks)"},
                 "namespace": {"type": "string", "description": "Isolated project namespace (defaults to current git repo or 'global')"},
                 "recoverability": {"type": "string", "enum": ["irreversible", "cheap", "tool"], "default": "irreversible"},
                 "tags": {"type": "array", "items": {"type": "string"}, "default": []},
                 "source_ref": {"type": "string", "default": ""},
+                "auto_supersede": {"type": "boolean", "default": False, "description": "Opt-in zero-LLM ChangeGuard semantic supersede for structured engineering facts"},
+                "supersedes_fact_id": {"type": "string", "description": "Optional explicit fact_id archived into bi-temporal history"},
             },
             "required": ["text"],
         },
     },
     {
         "name": "sense_query",
-        "description": "Query sense memory via two-tier L1 (INT8 LOCK) -> L2 (SIMD ternary BitPointer + cost-aware refetch).",
+        "description": "Query SENSE v0.5 memory via Pure-Rust Hybrid BM25+RRF + Two-Tier L1 (INT8 LOCK) -> L2 (SIMD Ternary BitPointer), with optional bi-temporal as_of/include_history.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Natural-language question"},
+                "query": {"type": "string", "description": "Natural-language or exact-ID question (RU or EN)"},
                 "namespace": {"type": "string", "description": "Target namespace (defaults to current git repo or 'global')"},
                 "include_global": {"type": "boolean", "default": True},
+                "hybrid": {"type": "boolean", "default": True, "description": "Enable Pure-Rust BM25+RRF exact-ID + semantic fusion"},
+                "enable_graph_hop": {"type": "boolean", "default": True, "description": "Enable Pure-Rust 2-Hop CSR Micro-Graph associative recall"},
+                "as_of": {"type": "integer", "description": "Optional bi-temporal point-in-time step for historical queries"},
+                "include_history": {"type": "boolean", "default": False, "description": "Include superseded historical facts"},
                 "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
             },
             "required": ["query"],
@@ -197,7 +211,7 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "sense_stats",
-        "description": "Report byte usage, LOCK/PTR counts, SIMD backend, and daemon RSS.",
+        "description": "Report byte usage, LOCK/PTR counts, SIMD backend, and daemon RSS for one namespace or all namespaces.",
         "inputSchema": {
             "type": "object",
             "properties": {"namespace": {"type": "string"}},
@@ -205,7 +219,7 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "sense_snapshot",
-        "description": "Atomically flush SSNP v2 snapshots to disk for one or all active namespaces.",
+        "description": "Atomically flush SSNP v3 bi-temporal snapshot(s) to disk for one namespace or all active namespaces.",
         "inputSchema": {
             "type": "object",
             "properties": {"namespace": {"type": "string"}},
@@ -213,8 +227,23 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "sense_namespaces",
-        "description": "List active memory namespaces with LOCK/PTR counts and byte utilization.",
+        "description": "List all active memory namespaces with LOCK/PTR counts and byte utilization.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "sense_compact",
+        "description": "1ms Zero-LLM turn-level context compactor (KEEP_VERBATIM / POINTERIZE / DROP + ChangeGuard) guaranteeing out_tokens <= target_token_budget.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "turns": {"type": "array", "items": {"type": "object"}, "description": "Chronological list of turns (turn_id, role, kind, text, token_count, source_ref, lam)"},
+                "target_token_budget": {"type": "integer", "default": 4000, "minimum": 64},
+                "keep_recent_turns": {"type": "integer", "default": 6, "minimum": 0},
+                "enable_change_guard": {"type": "boolean", "default": True},
+                "enable_pointerize": {"type": "boolean", "default": True},
+            },
+            "required": ["turns"],
+        },
     },
 ]
 
@@ -244,7 +273,7 @@ def handle_rpc(client: DaemonRPCClient, default_ns: str, req: dict) -> dict | No
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sense-memory", "version": "0.4.0"},
+                "serverInfo": {"name": "sense-memory", "version": "0.7.0"},
             },
         }
     if method == "ping":
@@ -279,6 +308,10 @@ def handle_rpc(client: DaemonRPCClient, default_ns: str, req: dict) -> dict | No
                 dresp = client.request("snapshot", dict(args))
             elif name == "sense_namespaces":
                 dresp = client.request("namespaces", {})
+            elif name == "sense_compact":
+                if "turns" not in args:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "sense_compact requires 'turns'"}}
+                dresp = client.request("compact", dict(args))
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
 
@@ -298,7 +331,7 @@ def handle_rpc(client: DaemonRPCClient, default_ns: str, req: dict) -> dict | No
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Stdlib-only stdio MCP bridge for sense-daemon.")
+    parser = argparse.ArgumentParser(description="SENSE v0.4 stdlib-only stdio MCP bridge.")
     parser.add_argument("--state-dir", type=str, default=str(default_state_dir()))
     parser.add_argument("--socket-path", type=str, default=None)
     parser.add_argument("--budget-bytes", type=int, default=32768)

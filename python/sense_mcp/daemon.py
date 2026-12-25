@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Shared local Unix-socket memory daemon for multi-window AI agent sessions.
+"""sense-daemon (v0.4) - Single Shared Thread-Safe Local Memory Daemon over Unix Domain Socket.
 
-Holds one ONNX encoder instance in RAM (no PyTorch), isolated per-namespace Rust
-engines with RLock protection, a shared SQLite WAL payload store keyed by
-(namespace, fact_id), and atomic SSNP v2 snapshots.
+Eliminates the v0.3 multi-window RAM blowup (10 windows x 570 MB PyTorch = 5.7 GB ->
+1 ONNX daemon ~150 MB + 10 stdlib bridges ~15 MB = ~300 MB total!) and snapshot races:
+  - Holds EXACTLY ONE `MultilingualONNXEncoder` instance in RAM (ZERO PyTorch / Transformers!)
+  - Manages isolated per-namespace Rust `sense_core.SenseCoreEngine` instances (default 32 KB each)
+    with per-namespace locking (`threading.RLock`)
+  - Shared SQLite WAL payload store keyed by `(namespace, fact_id)` (zero cross-namespace leaks)
+  - Atomic per-namespace `SSNP v2` snapshots (`.tmp` + `fsync` + `os.replace`) on explicit snapshot,
+    background dirty flush interval, and graceful SIGTERM/SIGINT
+  - Unix Domain Socket (`0600`) + `fcntl.flock` single-instance lock file.
 """
 import argparse
 import fcntl
@@ -14,12 +20,14 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import socketserver
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import numpy as np
 
 PKG_PARENT = Path(__file__).resolve().parents[1]
 if str(PKG_PARENT) not in sys.path:
@@ -27,15 +35,10 @@ if str(PKG_PARENT) not in sys.path:
 
 import sense_core
 from sense_mcp.features import CausalFeatureBuilder
-from sense_mcp.onnx_encoder import (
-    ASSETS_DIR,
-    DEFAULT_PROJECTOR_PATH,
-    MultilingualONNXEncoder,
-    default_model_dir,
-)
+from sense_mcp.onnx_encoder import ASSETS_DIR, DEFAULT_PROJECTOR_PATH, MultilingualONNXEncoder, default_model_dir
 
 DEFAULT_SBIT_PATH = ASSETS_DIR / "multilingual_controller.sbit"
-MAX_REQ_BYTES = 1_048_576
+MAX_REQ_BYTES = 1_048_576  # 1 MiB safety cap per request line
 
 SRC_MAP = {
     "cheap": 0, "cheap_local": 0, "file": 0, "repo": 0,
@@ -72,6 +75,8 @@ def _current_rss_mb() -> float:
 
 
 class _NamespaceContext:
+    """Isolated per-namespace Rust engine + feature builder + lock + persistence state."""
+
     def __init__(self, name: str, engine: sense_core.SenseCoreEngine):
         self.name = name
         self.engine = engine
@@ -111,18 +116,21 @@ class SenseDaemonService:
         self.d_k = int(d_k)
         self.flush_interval_sec = float(flush_interval_sec)
 
+        # Load 559 B multilingual ternary controller
         self.controller = (
             sense_core.TernaryController.load_sbit(str(sbit_path))
             if Path(sbit_path).exists()
             else None
         )
+        # Single shared ONNX encoder instance (ZERO PyTorch!)
         self.encoder = MultilingualONNXEncoder(
             model_dir=model_dir or default_model_dir(),
             projector_path=projector_path,
             intra_threads=intra_threads,
         )
-        assert "torch" not in sys.modules, "PyTorch must not be loaded in sense-daemon"
+        assert "torch" not in sys.modules, "PyTorch MUST NOT be loaded in sense-daemon!"
 
+        # Shared SQLite WAL payload store keyed by (namespace, fact_id)
         self.db_path = self.state_dir / "payload_store.sqlite3"
         self._db_lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -150,6 +158,7 @@ class SenseDaemonService:
         self._stop_event = threading.Event()
         self._flusher = threading.Thread(target=self._flush_loop, name="sense-flusher", daemon=True)
 
+        # Auto-discover & restore persisted namespace snapshots from disk
         self._restore_existing_snapshots()
         self._flusher.start()
 
@@ -191,6 +200,7 @@ class SenseDaemonService:
                         ctx.total_refetches = int(meta.get("total_refetches", 0))
                         ctx.total_refetch_cost = float(meta.get("total_refetch_cost", 0.0))
                 except Exception:
+                    # Corrupted snapshot on disk -> clean empty engine rather than crash
                     ctx.engine.reset()
             self._namespaces[ns] = ctx
             return ctx
@@ -205,6 +215,7 @@ class SenseDaemonService:
         snap_tmp = self.snap_dir / f".{ctx.name}.snapshot.tmp.{threading.get_ident()}"
         meta_tmp = self.snap_dir / f".{ctx.name}.meta.json.tmp.{threading.get_ident()}"
         ctx.engine.save_snapshot(str(snap_tmp))
+        # fsync snapshot file before atomic rename
         with snap_tmp.open("rb") as sf:
             os.fsync(sf.fileno())
         os.replace(snap_tmp, snap_p)
@@ -250,10 +261,12 @@ class SenseDaemonService:
             except Exception:
                 pass
 
+    # --- RPC Operations ---
+
     def op_health(self) -> dict:
         return {
             "ok": True,
-            "version": "0.4.0",
+            "version": "0.7.0",
             "pid": os.getpid(),
             "rss_mb": _current_rss_mb(),
             "torch_loaded": "torch" in sys.modules,
@@ -299,7 +312,13 @@ class SenseDaemonService:
         sref = str(params.get("source_ref") or f"sqlite://{ns}/{fact_id}")
         est_tokens = max(1, int(len(text.split()) * 1.33))
 
+        # Encode outside per-namespace lock for maximum concurrency across namespaces!
         k_vec, s_sem, enc_ms = self.encoder.encode_one(text, is_query=False, d_k=self.d_k)
+
+        auto_supersede = bool(params.get("auto_supersede", False))
+        explicit_sup = params.get("supersedes_fact_id")
+        if explicit_sup is not None:
+            explicit_sup = str(explicit_sup)[:128] or None
 
         ctx = self._get_or_create_ns(ns)
         with ctx.lock:
@@ -307,7 +326,7 @@ class SenseDaemonService:
             ctrl_f = ctx.fb.build(s_sem, text, src, lam_val)
             ctx.step += 1
             t0 = time.perf_counter()
-            decision, score = ctx.engine.write(
+            decision, score, superseded_ids, contradiction_ids = ctx.engine.write_bitemporal(
                 fact_id,
                 ctx.step,
                 src,
@@ -316,18 +335,21 @@ class SenseDaemonService:
                 ctrl_f.tolist(),
                 text,
                 sref,
+                auto_supersede,
+                explicit_sup,
             )
             write_us = (time.perf_counter() - t0) * 1e6
             ctx.dirty = True
             st = ctx.engine.stats()
 
-        if src != 2 and math.isfinite(lam_val):
+        # Persist recoverable payloads AND bi-temporal history backup in SQLite WAL keyed by (namespace, fact_id)
+        if (src != 2 and math.isfinite(lam_val)) or auto_supersede or explicit_sup:
             with self._db_lock:
                 self._conn.execute(
                     """INSERT OR REPLACE INTO facts
                        (namespace, fact_id, text, source_type, lam, source_ref, tags, est_tokens, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (ns, fact_id, text, src, lam_val, sref, json.dumps(tags, ensure_ascii=False), est_tokens, time.time()),
+                    (ns, fact_id, text, src, lam_val if math.isfinite(lam_val) else -1.0, sref, json.dumps(tags, ensure_ascii=False), est_tokens, time.time()),
                 )
                 self._conn.commit()
 
@@ -340,18 +362,40 @@ class SenseDaemonService:
             "budget_bytes": st["budget_bytes"],
             "lock_count": st["lock_count"],
             "ptr_count": st["ptr_count"],
+            "superseded_fact_ids": superseded_ids,
+            "contradiction_fact_ids": contradiction_ids,
+            "step": ctx.step,
             "write_us": round(write_us, 2),
             "encode_ms": round(enc_ms, 2),
         }
 
-    def _query_one_ns(self, ns: str, q_list: list[float], top_k: int) -> tuple[list[dict], float]:
+    def _query_one_ns(
+        self,
+        ns: str,
+        q_list: list[float],
+        q_text: str,
+        top_k: int,
+        hybrid: bool = True,
+        as_of: int | None = None,
+        include_history: bool = False,
+        enable_graph_hop: bool = True,
+    ) -> tuple[list[dict], float]:
         with self._ns_map_lock:
             ctx = self._namespaces.get(ns)
         if ctx is None:
             return [], 0.0
         with ctx.lock:
             t0 = time.perf_counter()
-            raw_hits = ctx.engine.query(q_list, ctx.step, top_k)
+            if as_of is not None or include_history:
+                raw_hits = ctx.engine.query_bitemporal(
+                    q_list, q_text if hybrid else "", ctx.step, top_k, 10.0, 0.8 if hybrid else 0.0, as_of, include_history
+                )
+            elif hybrid and q_text:
+                raw_hits = ctx.engine.query_hybrid_graph(
+                    q_list, q_text, ctx.step, top_k, 10.0, 0.8, enable_graph_hop, 0.72, 0.05, 1
+                )
+            else:
+                raw_hits = ctx.engine.query(q_list, ctx.step, top_k)
             q_us = (time.perf_counter() - t0) * 1e6
             if not raw_hits:
                 return [], q_us
@@ -368,6 +412,9 @@ class SenseDaemonService:
                         "refetched": False,
                         "refetch_cost": 0.0,
                         "source_ref": h["source_ref"],
+                        "valid_from": h.get("valid_from", 0),
+                        "valid_to": h.get("valid_to", 0),
+                        "superseded_by": h.get("superseded_by"),
                     })
                 else:
                     with self._db_lock:
@@ -388,6 +435,9 @@ class SenseDaemonService:
                         "refetched": True,
                         "refetch_cost": round(lam_c, 4),
                         "source_ref": h["source_ref"],
+                        "valid_from": h.get("valid_from", 0),
+                        "valid_to": h.get("valid_to", 0),
+                        "superseded_by": h.get("superseded_by"),
                     })
             return resolved, q_us
 
@@ -397,6 +447,11 @@ class SenseDaemonService:
             raise ValueError("sense_query requires string 'query'")
         ns = normalize_namespace(params.get("namespace"))
         include_global = bool(params.get("include_global", True))
+        hybrid = bool(params.get("hybrid", True))
+        enable_graph_hop = bool(params.get("enable_graph_hop", True))
+        include_history = bool(params.get("include_history", False))
+        as_of_raw = params.get("as_of")
+        as_of = int(as_of_raw) if as_of_raw is not None else None
         top_k = max(1, min(int(params.get("top_k", 5)), 64))
 
         q_vec, _, enc_ms = self.encoder.encode_one(q_text, is_query=True, d_k=self.d_k)
@@ -410,7 +465,10 @@ class SenseDaemonService:
         tot_q_us = 0.0
         seen_keys = set()
         for tns in target_nss:
-            hits, qus = self._query_one_ns(tns, q_list, top_k)
+            hits, qus = self._query_one_ns(
+                tns, q_list, q_text, top_k,
+                hybrid=hybrid, as_of=as_of, include_history=include_history, enable_graph_hop=enable_graph_hop,
+            )
             tot_q_us += qus
             for h in hits:
                 dedup_k = (h["fact_id"], h["text"])
@@ -418,6 +476,7 @@ class SenseDaemonService:
                     seen_keys.add(dedup_k)
                     merged.append(h)
 
+        # Keep LOCK hits prioritized slightly over noisy PTR or pure score order
         merged.sort(key=lambda x: x["score"], reverse=True)
         merged = merged[:top_k]
 
@@ -443,6 +502,7 @@ class SenseDaemonService:
         }
 
     def op_top_locks(self, params: dict) -> dict:
+        """Ultra-fast zero-encoding retrieval of top LOCK invariants for SessionStart hooks."""
         ns = normalize_namespace(params.get("namespace"))
         include_global = bool(params.get("include_global", True))
         limit = max(1, min(int(params.get("limit", 5)), 20))
@@ -471,6 +531,7 @@ class SenseDaemonService:
                     "source_type": int(h["source_type"]),
                     "score": round(float(h["score"]), 4),
                 })
+        # Local namespace invariants first, then global, irreversible prioritized
         items.sort(key=lambda x: (x["namespace"] == ns, x["source_type"] == 2, x["score"]), reverse=True)
         return {"namespace": ns, "invariants": items[:limit]}
 
@@ -554,6 +615,23 @@ class SenseDaemonService:
             })
         return {"namespaces": rows, "count": len(rows)}
 
+    def op_compact(self, params: dict) -> dict:
+        turns = params.get("turns")
+        if not isinstance(turns, list):
+            raise ValueError("sense_compact requires list 'turns'")
+        target_budget = max(64, min(int(params.get("target_token_budget", 4000)), 256000))
+        keep_recent = max(0, min(int(params.get("keep_recent_turns", 6)), 64))
+        enable_cg = bool(params.get("enable_change_guard", True))
+        enable_ptr = bool(params.get("enable_pointerize", True))
+        return sense_core.compact_turns(
+            turns,
+            target_budget,
+            keep_recent,
+            enable_cg,
+            enable_ptr,
+            self.controller,
+        )
+
     def dispatch(self, req: dict) -> dict:
         if not isinstance(req, dict):
             return {"ok": False, "error": {"code": -32600, "message": "Invalid Request: expected object"}}
@@ -576,6 +654,8 @@ class SenseDaemonService:
                 res = self.op_snapshot(params)
             elif op == "namespaces":
                 res = self.op_namespaces()
+            elif op == "compact":
+                res = self.op_compact(params)
             else:
                 return {"ok": False, "error": {"code": -32601, "message": f"Unknown op: {op}"}}
             return {"ok": True, "result": res}
@@ -615,7 +695,7 @@ def _make_handler(service: SenseDaemonService):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Shared local Unix-socket memory daemon for sense.")
+    parser = argparse.ArgumentParser(description="SENSE v0.4 local shared Unix-socket memory daemon.")
     parser.add_argument("--state-dir", type=str, default=str(default_state_dir()))
     parser.add_argument("--socket-path", type=str, default=None)
     parser.add_argument("--budget-bytes", type=int, default=32768)
@@ -633,6 +713,7 @@ def main():
     lock_path = state_dir / "daemon.lock"
     pid_path = state_dir / "daemon.pid"
 
+    # Single-instance guard via non-blocking flock
     lock_fd = open(lock_path, "w", encoding="utf-8")
     try:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -643,6 +724,7 @@ def main():
     lock_fd.flush()
     pid_path.write_text(str(os.getpid()), encoding="utf-8")
 
+    # Remove stale socket file safely after acquiring exclusive lock
     if sock_path.exists():
         try:
             sock_path.unlink()

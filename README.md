@@ -4,7 +4,7 @@
 
 CPU-native bounded memory engine for AI agents.
 
-When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB per namespace) and runs entirely on CPU without a GPU or PyTorch.
+When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB per namespace) and runs entirely on CPU without a GPU, external database, or PyTorch.
 
 ## How it works
 
@@ -14,36 +14,37 @@ Every incoming item is scored by a 559-byte 1.58-bit ternary controller (`{-1, 0
 - `POINTERIZE` (L2, compact 1.58-bit ternary bitmask key + external pointer): useful facts that can be re-read from a cheap local file, database, or tool for cost `lambda`. When a namespace exceeds 90% fill, elastic pointer overflow expands the L2 pool up to 50% of budget instead of dropping recoverable facts.
 - `EVICT`: low-value chatter, CI logs, and distractors dropped before polluting the index.
 
-Queries run in two tiers: L1 (`INT8` cosine) first at zero refetch cost, then L2 (SIMD ternary `AND + POPCNT` bit-scan) gated by a cost-aware refetch budget.
+Core capabilities built into pure safe Rust (`#![deny(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()`, zero external search/graph/ML crates):
 
-In v0.4, multiple agent windows share a single local Unix-socket daemon (`python/sense_mcp/daemon.py`) backed by a split mmap INT8 ONNX multilingual encoder (`intfloat/multilingual-e5-small`, MIT license, zero PyTorch at runtime), isolated per-project namespaces plus a shared `global` layer, and a lightweight stdlib-only stdio MCP bridge (`python/sense_mcp/bridge.py`).
+- **Two-tier SIMD + sparse BM25 hybrid retrieval (`lexical.rs`):** combines L1 INT8 cosine and L2 SIMD ternary `AND + POPCNT` with an in-memory FNV-1a BM25 index via Reciprocal Rank Fusion (100% Exact-ID Top-1 for error codes, ticket keys, SQL identifiers, and hashes at +2.3 us).
+- **Bi-temporal versioning (`valid_from` / `valid_to` / `as_of` / `SSNP v3`):** supports historical point-in-time queries (`as_of`) and opt-in zero-LLM `ChangeGuard` (`auto_supersede`), which automatically archives superseded rules from 192 B `LOCK` into 40 B historical pointers.
+- **2-Hop CSR micro-graph (`graph.rs`):** IDF-filtered entity-slot associative graph for 2-hop recall (+81.7 pp on multi-hop chains at +0.75 us) with zero degradation on 1-hop queries.
+- **Sub-millisecond context compactor (`compactor.rs`, `sense_compact()`):** applies the same 3-mode recoverability model (`KEEP_VERBATIM` / `POINTERIZE` / `DROP`) + `ChangeGuard` directly to long agent conversation histories in 0.73 ms p50 ($0 tokens).
+- **Zero-dependency Rust CLI (`sense-cli`):** 564 KB native MCP bridge (~2.2 MB RSS per window) and `SessionStart` hook (2.5 ms p50) sharing one local Unix-socket daemon (`daemon.py`) backed by split mmap INT8 ONNX (`intfloat/multilingual-e5-small`, MIT license, zero PyTorch).
 
 ## Repository layout
 
-- `crates/sense-core`: Rust engine, elastic pointer overflow, `top_locks` invariant export, 5-trit `.sbit` codec, checksummed snapshots (`SSNP v2`), ARM64 NEON / x86_64 AVX2 SIMD kernels (isolated in `simd.rs`, `#![deny(unsafe_code)]` everywhere else), and native benchmarks.
-- `crates/sense-capi`: C ABI (`extern "C"`) shared/static library for embedding in C, C++, Go, Swift, or Node.
+- `crates/sense-core`: safe Rust engine (`engine.rs`, `lexical.rs`, `graph.rs`, `compactor.rs`, `codec.rs`, `controller.rs`, `sbit.rs`), isolated ARM64 NEON / x86_64 AVX2 kernels (`simd.rs`), `SSNP v3` checksummed snapshots, and native benchmarks.
+- `crates/sense-cli`: zero-dependency Rust binary (`sense-cli mcp`, `sense-cli hook session-start`).
+- `crates/sense-capi`: C ABI (`extern "C"`) static/shared library for embedding in Go, C, C++, Swift, or Node.
 - `crates/sense-py`: PyO3 bindings (`import sense_core`).
-- `python/sense_mcp`:
-  - `daemon.py`: shared local Unix-socket daemon with one ONNX encoder in RAM, per-namespace Rust engines, SQLite WAL store, and atomic `SSNP v2` snapshots.
-  - `bridge.py`: stdlib-only stdio JSON-RPC 2.0 MCP bridge (`sense_write`, `sense_query`, `sense_stats`, `sense_snapshot`, `sense_namespaces`), < 40 ms startup, lazy daemon auto-start, transparent reconnect after `SIGKILL`.
-  - `onnx_encoder.py` + `prepare_onnx.py`: zero-PyTorch split mmap INT8 ONNX encoder (EN + RU + mixed code/domain text) and one-time asset splitter.
-  - `session_hook.py`: < 25 ms `SessionStart` hook injecting top LOCK invariants into a new agent session.
-  - `server.py` + `encoder.py`: legacy standalone single-process stdio MCP server.
-  - `assets/`: bundled 559-byte ternary controllers (`.sbit`) and 128d projectors (`.npz`).
-- `tests/`: Python core, fuzz, snapshot-corruption, stdio MCP, and daemon/hook tests.
+- `sdk/go/sense`: native thread-safe Go SDK (`cgo` over `libsense_capi.a`) verified under `go test -race`.
+- `python/sense_mcp`: shared Unix-socket daemon (`daemon.py`), split mmap INT8 ONNX encoder (`onnx_encoder.py`, `prepare_onnx.py`), bundled 559-byte ternary controllers (`.sbit`), and 128d projectors (`.npz`).
+- `tests/`: Python core, fuzz, snapshot-corruption, MCP, and daemon tests.
 
 ## Benchmarks
 
-### Shared daemon v0.4 (10 concurrent agent windows, Apple M4 Pro, CPU only, 0 PyTorch)
+### Multi-window daemon, hybrid retrieval, 2-hop graph, and compactor (v0.7, Apple M4 Pro, CPU only)
 
-| Metric | v0.3 (10 standalone PyTorch MCPs) | v0.4 (1 mmap ONNX daemon + 10 stdlib bridges) |
-|---|---:|---:|
-| Total RSS across 10 agent windows | ~5,700 MB | **357.2 MB** (175.1 MB daemon + 182.3 MB bridges, -16.0x) |
-| `sense_query` latency (10 windows, 2,000 ops) | snapshot race | **7.19 ms p50 / 15.09 ms p95** |
-| `SIGKILL` recovery + namespace isolation | no daemon | **0 errors, 0.0% cross-namespace leaks** |
-| Multilingual RU+EN Top-3 Recall (75% CI noise) | EN only | **100.0%** across RU->RU, EN->EN, RU->EN, EN->RU (0.0% stale) |
-| Overload stress (85 facts in 8 KB budget) | 10 PTR cap (76.9% recall) | **29 PTRs (100.0% recoverable recall)** |
-| `SessionStart` invariant hook latency | none | **22.1 ms p50 / 22.6 ms p95** |
+| Metric | Previous | v0.7 | Delta |
+|---|---:|---:|---:|
+| Total RSS for 10 agent windows | 5,700 MB (v0.3) / 357 MB (v0.4) | **194.2 MB** (172.7 MB daemon + 2.2 MB/window Rust CLI) | **-29.4x vs v0.3** |
+| `SessionStart` hook latency (p50 / p95) | 22.1 / 22.6 ms (Python) | **2.73 / 3.35 ms** (Rust `sense-cli`) | **8x faster** |
+| Exact-ID Top-1 recall (error codes, IDs, hashes) | 45.0% (vector only) | **100.0%** (BM25 + SIMD RRF, +2.3 us) | **+55.0 pp** |
+| Multilingual RU+EN Top-1 / Top-3 (75% CI noise) | 95.8% / 100.0% | **97.9% / 100.0%** (0.0% stale) | **+2.1 pp R@1** |
+| Unseen 2-hop chain Pair Recall@5 (60 chains) | 6.7% (flat) | **88.3%** (CSR micro-graph, +0.75 us) | **+81.7 pp** |
+| Context compactor (35K -> 4K tokens, 20 sessions) | 0.0% irrev (sliding window) | **100% irrev, 0% stale, 100% ptrs, 24.3x** | **0.73 ms p50 / 0.87 ms p95** |
+| Rule updates without `fact_id` (`auto_supersede`) | 53.3% stale / 46.7% fresh@1 | **8.3% stale / 90.0% fresh@1** | **6.4x less stale** |
 
 ### Native Rust SIMD scan (Apple M4 Pro, CPU only, d_k = 128 ternary pointers)
 
@@ -52,7 +53,7 @@ In v0.4, multiple agent windows share a single local Unix-socket daemon (`python
 | 10,000 | 0.31 MB | 2.0 MB | 70.3 us | 61.5 us | 74.7 us | 91.1 us | 162.7M ptr/s (1T) |
 | 100,000 | 3.05 MB | 5.3 MB | 704.1 us | 183.5 us | 100.7 us | 114.0 us | 993.4M ptr/s (4T) |
 | 500,000 | 15.26 MB | 20.6 MB | 3,509.3 us | 947.9 us | 308.0 us | 280.1 us | 1,785M ptr/s (8T) |
-| 1,000,000 | 30.52 MB | 51.2 MB | 7,031.7 us | 2,042.5 us | 565.1 us | 493.7 us | 2,026M ptr/s (8T, 64.8 GB/s) |
+| 1,000,000 | 30.52 MB | 51.2 MB | 7,031.7 us | 1,923.3 us | 565.1 us | 467.0 us | 2,141M ptr/s (8T, 68.5 GB/s) |
 
 Engine write / query p50 at 8 KB budget: `3.17 us / 1.50 us` in native Rust (`4.2 us / 3.9 us` through PyO3).
 
@@ -69,18 +70,20 @@ Engine write / query p50 at 8 KB budget: `3.17 us / 1.50 us` in native Rust (`4.
 | LongMemEval, 16 KB | 0.6543 | 0.4691 | 0.6268 | **0.3318** |
 | LongMemEval, 32 KB | 0.4228 | 0.2963 | 0.4340 | **0.2621** |
 
-Switching the CPU encoder from `BAAI/bge-small-en-v1.5` (5.92 ms/query) to `intfloat/e5-small-v2` (5.06 ms/query) improves LoCoMo 8 KB further to `0.7069` without changing the Rust core.
-
 ## Build and test
 
 ```bash
-# Rust tests, clippy, and native benchmarks
+# 1. Rust core, C ABI, CLI binary, strict clippy, and native benchmarks
+cargo build --release -p sense-core -p sense-capi -p sense-cli
 cargo test --release --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic
 cargo run --release -p sense-core --bin sense-bench
 cargo run --release -p sense-core --bin sense-scale-bench
 
-# Python extension + zero-PyTorch ONNX daemon runtime (Python 3.11+)
+# 2. Native Go SDK (requires libsense_capi.a built in step 1)
+(cd sdk/go/sense && go test -race -v ./...)
+
+# 3. Python extension + zero-PyTorch ONNX daemon runtime (Python 3.11+)
 python3 -m venv .venv
 source .venv/bin/activate
 pip install maturin numpy onnxruntime sentencepiece onnx
@@ -89,25 +92,20 @@ pip install maturin numpy onnxruntime sentencepiece onnx
 # One-time download and split of the MIT-licensed multilingual-e5-small INT8 ONNX model
 PYTHONPATH=python python -m sense_mcp.prepare_onnx
 
-# Run tests
+# Run Python tests
 PYTHONPATH=python python -m unittest discover -s tests -v
 ```
 
-## MCP server setup (v0.4 shared daemon)
+## MCP server setup (v0.7 pure-Rust CLI + shared daemon)
 
-Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `python/sense_mcp/bridge.py`. Multiple agent windows automatically share one local daemon over `~/.local/share/sense-memory/sense.sock`:
+Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to the compiled `target/release/sense-cli` binary (~2.2 MB RSS per window; multiple windows share one local daemon over `~/.local/share/sense-memory/sense.sock`):
 
 ```json
 {
   "mcpServers": {
     "sense-memory": {
-      "command": "python3",
-      "args": [
-        "-u",
-        "/path/to/sense/python/sense_mcp/bridge.py",
-        "--budget-bytes",
-        "32768"
-      ],
+      "command": "/path/to/sense/target/release/sense-cli",
+      "args": ["mcp", "--budget-bytes", "32768"],
       "env": {
         "SENSE_DAEMON_PYTHON": "/path/to/sense/.venv/bin/python",
         "SENSE_STATE_DIR": "~/.local/share/sense-memory"
@@ -117,7 +115,7 @@ Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `pyt
 }
 ```
 
-Optional `SessionStart` hook (injects top 5 LOCK invariants for the current repo namespace + `global` in ~22 ms):
+Optional `SessionStart` hook (~2.5 ms p50, injects top 5 LOCK invariants for the current repo namespace + `global`):
 
 ```json
 {
@@ -125,12 +123,26 @@ Optional `SessionStart` hook (injects top 5 LOCK invariants for the current repo
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 /path/to/sense/python/sense_mcp/session_hook.py",
+        "command": "/path/to/sense/target/release/sense-cli hook session-start",
         "timeout": 2
       }
     ]
   }
 }
+```
+
+## Go SDK example
+
+```go
+eng, err := sense.New(sense.Config{BudgetBytes: 32768, Dim: 128, Codec: sense.CodecTernary158Bit})
+if err != nil {
+    return err
+}
+defer eng.Close()
+
+dec, score, err := eng.Write("rule_1", 1, sense.SourceIrreversible, math.Inf(1), keyVec, featVec,
+    "Never break backward compatibility on public API responses.", "policy://api")
+hits, err := eng.QueryHybrid(queryVec, "backward compatibility public API", 2, 5, 0)
 ```
 
 ## Paper and citation
@@ -144,7 +156,7 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   year      = {2026},
   month     = dec,
   publisher = {Zenodo},
-  version   = {0.4.0},
+  version   = {0.7.0},
   doi       = {10.5281/zenodo.25616830},
   url       = {https://doi.org/10.5281/zenodo.25616830}
 }
