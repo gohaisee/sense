@@ -121,6 +121,9 @@ impl PySenseCoreEngine {
         age_decay_strength = 0.90,
         age_window_mult = 1.4,
         ptr_budget_cap_low_p = 0.05,
+        elastic_fill_start = 0.90,
+        elastic_ptr_max_share = 0.50,
+        elastic_min_p = 0.92,
         controller = None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -143,6 +146,9 @@ impl PySenseCoreEngine {
         age_decay_strength: f32,
         age_window_mult: f32,
         ptr_budget_cap_low_p: f32,
+        elastic_fill_start: f32,
+        elastic_ptr_max_share: f32,
+        elastic_min_p: f32,
         controller: Option<PyTernaryController>,
     ) -> PyResult<Self> {
         if d_k == 0 || d_k > 512 || !d_k.is_multiple_of(8) {
@@ -171,6 +177,9 @@ impl PySenseCoreEngine {
                 age_decay_strength,
                 age_window_mult,
                 ptr_budget_cap_low_p,
+                elastic_fill_start,
+                elastic_ptr_max_share,
+                elastic_min_p,
             },
         };
         Ok(Self {
@@ -260,6 +269,24 @@ impl PySenseCoreEngine {
                     SlotMode::Ptr => "PTR",
                 },
             )?;
+            d.set_item("score", h.score)?;
+            d.set_item("lam", h.lam)?;
+            d.set_item("source_type", h.source_type as u8)?;
+            d.set_item("payload", h.payload)?;
+            d.set_item("source_ref", h.source_ref)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (limit = 5))]
+    fn top_locks<'py>(&self, py: Python<'py>, limit: usize) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let hits = self.inner.top_locks(limit);
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let d = PyDict::new(py);
+            d.set_item("fact_id", h.fact_id)?;
+            d.set_item("mode", "LOCK")?;
             d.set_item("score", h.score)?;
             d.set_item("lam", h.lam)?;
             d.set_item("source_type", h.source_type as u8)?;

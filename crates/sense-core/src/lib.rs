@@ -258,4 +258,57 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn test_elastic_ptr_overflow_and_budgets() {
+        let ctrl = TernaryController::new(
+            80, 24, vec![0; 80], 0.1, 2.5, vec![0; 24 * 80], 0.1, vec![0.0; 24],
+            vec![0; 24], 0.1, 0.0, vec![1.0; 24], vec![0.0; 24], vec![0.0; 80], vec![1.0; 80],
+        )
+        .unwrap();
+        let mut v = vec![0.0f32; 128];
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = ((i as f32) * 0.19).sin();
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+
+        for &budget in &[0usize, 128, 4096, 8192, 32768] {
+            let cfg = SenseConfig { budget_bytes: budget, d_k: 128, ..Default::default() };
+            let mut eng = SenseCoreEngine::new(cfg, Some(ctrl.clone()));
+            assert!(eng.used_bytes() <= budget);
+            for i in 0..85u64 {
+                let src = if i < 20 {
+                    SourceType::Irreversible
+                } else if i < 65 {
+                    SourceType::Cheap
+                } else {
+                    SourceType::Tool
+                };
+                let lam = match src {
+                    SourceType::Irreversible => f32::INFINITY,
+                    SourceType::Cheap => 0.08,
+                    SourceType::Tool => 0.45,
+                };
+                eng.write(
+                    format!("fact_{i}"),
+                    i + 1,
+                    src,
+                    lam,
+                    &v,
+                    &[0.1; 76],
+                    format!("payload_{i}"),
+                    format!("ref://{i}"),
+                );
+                assert!(eng.used_bytes() <= budget);
+            }
+            if budget == 8192 {
+                let st = eng.stats();
+                assert!(st.ptr_count > 15, "expected elastic ptr_count > 15 at 8 KB, got {}", st.ptr_count);
+                assert!(eng.top_locks(5).len() <= 5);
+            }
+        }
+    }
 }

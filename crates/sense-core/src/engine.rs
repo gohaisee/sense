@@ -74,6 +74,9 @@ pub struct AdaptivePressureConfig {
     pub age_decay_strength: f32,
     pub age_window_mult: f32,
     pub ptr_budget_cap_low_p: f32,
+    pub elastic_fill_start: f32,
+    pub elastic_ptr_max_share: f32,
+    pub elastic_min_p: f32,
 }
 
 impl Default for AdaptivePressureConfig {
@@ -89,6 +92,9 @@ impl Default for AdaptivePressureConfig {
             age_decay_strength: 0.90,
             age_window_mult: 1.4,
             ptr_budget_cap_low_p: 0.05,
+            elastic_fill_start: 0.90,
+            elastic_ptr_max_share: 0.50,
+            elastic_min_p: 0.92,
         }
     }
 }
@@ -589,12 +595,26 @@ impl SenseCoreEngine {
     }
 
     #[inline]
-    fn ptr_cap_bytes(&self) -> usize {
-        if self.cur_pressure >= self.config.gate.ptr_pressure_thresh {
-            self.config.budget_bytes
-        } else {
-            ((self.config.budget_bytes as f32) * self.config.gate.ptr_budget_cap_low_p) as usize
+    fn ptr_cap_bytes_for(&self, p_reuse: f32) -> usize {
+        let g = &self.config.gate;
+        if self.cur_pressure >= g.ptr_pressure_thresh {
+            return self.config.budget_bytes;
         }
+        let base_share = g.ptr_budget_cap_low_p;
+        let fill_ratio = (self.used_bytes as f32) / (self.config.budget_bytes.max(1) as f32);
+        let share = if fill_ratio >= g.elastic_fill_start
+            && p_reuse >= g.elastic_min_p
+            && g.elastic_ptr_max_share > base_share
+        {
+            let fill_ramp = ((fill_ratio - g.elastic_fill_start)
+                / (1.0 - g.elastic_fill_start).max(1e-6))
+            .clamp(0.0, 1.0);
+            let excess = ((self.total_writes as f32) / self.cap_lock.max(1.0) - 1.0).clamp(0.0, 1.0);
+            base_share + (g.elastic_ptr_max_share - base_share) * fill_ramp * excess
+        } else {
+            base_share
+        };
+        ((self.config.budget_bytes as f32) * share) as usize
     }
 
     #[inline]
@@ -733,10 +753,11 @@ impl SenseCoreEngine {
                 SlotMode::Lock => {
                     let src = self.locks.srcs[victim.idx];
                     let lam = self.locks.lams[victim.idx];
+                    let vp = self.locks.p_reuses[victim.idx];
                     src != SourceType::Irreversible
                         && lam.is_finite()
                         && lam < 1.0
-                        && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes())
+                        && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes_for(vp))
                 }
                 SlotMode::Ptr => false,
             };
@@ -865,7 +886,7 @@ impl SenseCoreEngine {
         // Graceful fallback to PTR if LOCK couldn't fit a recoverable item
         if init_mode == SlotMode::Lock
             && !is_irrev
-            && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes())
+            && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes_for(p_reuse))
         {
             let ptr_dens = self.density_formula(SlotMode::Ptr, source_type, lam, p_reuse, 1, step, init_l_base);
             if self.free_space(self.ptr_bytes, ptr_dens) {
@@ -1094,6 +1115,38 @@ impl SenseCoreEngine {
         }
         let irf = u32::from(q_source_type == SourceType::Irreversible);
         (1.0, spent as f32, irf, n_false)
+    }
+
+    /// Return top LOCK slots ordered by irreversibility, reuse priority, and recency.
+    pub fn top_locks(&self, limit: usize) -> Vec<QueryHit> {
+        if limit == 0 || self.locks.len() == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..self.locks.len()).collect();
+        order.sort_by(|&a, &b| {
+            let a_irrev = u8::from(self.locks.srcs[a] == SourceType::Irreversible);
+            let b_irrev = u8::from(self.locks.srcs[b] == SourceType::Irreversible);
+            let a_prio = self.locks.p_reuses[a] * (1.0 + 0.5 * (self.locks.freqs[a].saturating_sub(1) as f32));
+            let b_prio = self.locks.p_reuses[b] * (1.0 + 0.5 * (self.locks.freqs[b].saturating_sub(1) as f32));
+            b_irrev
+                .cmp(&a_irrev)
+                .then_with(|| b_prio.total_cmp(&a_prio))
+                .then_with(|| self.locks.last_used[b].cmp(&self.locks.last_used[a]))
+                .then_with(|| self.locks.steps[b].cmp(&self.locks.steps[a]))
+        });
+        order
+            .into_iter()
+            .take(limit)
+            .map(|idx| QueryHit {
+                fact_id: self.locks.fact_ids[idx].clone(),
+                mode: SlotMode::Lock,
+                score: self.locks.p_reuses[idx],
+                lam: self.locks.lams[idx],
+                source_type: self.locks.srcs[idx],
+                payload: Some(self.locks.payloads[idx].clone()),
+                source_ref: self.locks.source_refs[idx].clone(),
+            })
+            .collect()
     }
 
     /// Serialize full engine state to binary snapshot bytes (v2 with trailing FNV-1a checksum).
