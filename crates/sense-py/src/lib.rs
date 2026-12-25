@@ -9,8 +9,8 @@ use pyo3::types::{PyBytes, PyDict};
 use ::sense_core::codec::{Codec, QueryRepr, encode_ptr_key};
 use ::sense_core::simd;
 use ::sense_core::{
-    AdaptivePressureConfig, CompactConfig, CompactTurn, SenseConfig, SenseCoreEngine, SlotMode,
-    SourceType, TernaryController, TurnKind, TurnRole, sense_compact,
+    AdaptivePressureConfig, CompactConfig, CompactTurn, OnlineConfig, SenseConfig, SenseCoreEngine,
+    SlotMode, SourceType, TernaryController, TurnKind, TurnRole, sense_compact,
 };
 
 #[pyclass(name = "TernaryController")]
@@ -45,6 +45,13 @@ impl PyTernaryController {
         )
         .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn new_byo_prior() -> Self {
+        Self {
+            inner: TernaryController::new_byo_prior(),
+        }
     }
 
     #[staticmethod]
@@ -450,6 +457,76 @@ impl PySenseCoreEngine {
             out.push(d);
         }
         Ok(out)
+    }
+
+    #[pyo3(signature = (
+        enabled = true,
+        ghost_only = false,
+        ghost_cap = 48,
+        ghost_sim_thresh = 0.42,
+        ghost_margin = 0.02,
+        lr = 0.04,
+        anchor_decay = 0.005,
+        grad_clip = 1.5,
+        w_max = 1.5,
+        neg_weight = 0.35,
+        update_every_k = 2,
+        max_updates_per_window = 24,
+        irrev_weight = 3.0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn configure_online(
+        &mut self,
+        enabled: bool,
+        ghost_only: bool,
+        ghost_cap: usize,
+        ghost_sim_thresh: f32,
+        ghost_margin: f32,
+        lr: f32,
+        anchor_decay: f32,
+        grad_clip: f32,
+        w_max: f32,
+        neg_weight: f32,
+        update_every_k: u32,
+        max_updates_per_window: u32,
+        irrev_weight: f32,
+    ) {
+        self.inner.configure_online(OnlineConfig {
+            enabled,
+            ghost_only,
+            ghost_cap,
+            ghost_sim_thresh,
+            ghost_margin,
+            lr,
+            anchor_decay,
+            grad_clip,
+            w_max,
+            neg_weight,
+            update_every_k,
+            max_updates_per_window,
+            irrev_weight,
+        });
+    }
+
+    fn online_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.inner.online_stats();
+        let d = PyDict::new(py);
+        d.set_item("enabled", st.enabled)?;
+        d.set_item("ghost_only", st.ghost_only)?;
+        d.set_item("total_updates", st.total_updates)?;
+        d.set_item("ghost_query_hits", st.ghost_query_hits)?;
+        d.set_item("ghost_write_hits", st.ghost_write_hits)?;
+        d.set_item("ptr_refetch_updates", st.ptr_refetch_updates)?;
+        d.set_item("dead_lock_updates", st.dead_lock_updates)?;
+        d.set_item("ghost_occupied", st.ghost_occupied)?;
+        d.set_item("approx_state_bytes", st.approx_state_bytes)?;
+        Ok(d)
+    }
+
+    fn controller_sbit_bytes<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner
+            .controller()
+            .map(|c| PyBytes::new(py, &c.to_sbit_bytes()))
     }
 
     fn lexical_index_bytes(&self) -> usize {

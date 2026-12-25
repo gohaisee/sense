@@ -95,6 +95,54 @@ impl TernaryController {
         })
     }
 
+    /// Safe embedding-agnostic 80->24->1 ternary prior for `--encoder-mode byo` (foreign vectors).
+    /// Penalizes obvious log syntax (dim 66) and boosts rules/tickets/irreversible/high-lambda facts,
+    /// with small deterministic hidden weights so online STE adapts immediately to foreign vector dims.
+    pub fn new_byo_prior() -> Self {
+        let in_dim = 80usize;
+        let hidden_dim = 24usize;
+        let mut ws_t = vec![0i8; in_dim];
+        ws_t[66] = -1; // is_log
+        ws_t[67] = 1;  // has_date_ticket
+        ws_t[72] = 1;  // has_rule
+        ws_t[74] = 1;  // is_irrev
+        ws_t[75] = 1;  // lam_clamped
+
+        // Deterministic sparse symmetry-breaking seed in w1_t/w2_t (no RNG crate needed)
+        let mut w1_t = vec![0i8; hidden_dim * in_dim];
+        for r in 0..hidden_dim {
+            for c in 0..64 {
+                let h = ((r * 131 + c * 37 + 17) % 11) as i8;
+                if h == 0 {
+                    w1_t[r * in_dim + c] = 1;
+                } else if h == 1 {
+                    w1_t[r * in_dim + c] = -1;
+                }
+            }
+        }
+        let w2_t: Vec<i8> = (0..hidden_dim)
+            .map(|r| if r % 2 == 0 { 1 } else { -1 })
+            .collect();
+
+        Self {
+            in_dim,
+            hidden_dim,
+            ws_t,
+            gs: 0.55,
+            bs: 0.30,
+            w1_t,
+            g1: 0.08,
+            b1: vec![0.0; hidden_dim],
+            w2_t,
+            g2: 0.08,
+            b2: 0.0,
+            ln_w: vec![1.0; hidden_dim],
+            ln_b: vec![0.0; hidden_dim],
+            mu: vec![0.0; in_dim],
+            sd: vec![1.0; in_dim],
+        }
+    }
+
     /// Exact packed model weight bytes (`ceil(n_trits / 5)` + FP16 biases/LN/scales = 559 B for 80->24->1).
     pub fn packed_weight_bytes(&self) -> usize {
         let n_trits = self.ws_t.len() + self.w1_t.len() + self.w2_t.len();

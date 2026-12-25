@@ -10,6 +10,7 @@ pub mod engine;
 pub mod features;
 pub mod graph;
 pub mod lexical;
+pub mod online;
 pub mod sbit;
 pub mod simd;
 pub mod sproj;
@@ -29,12 +30,13 @@ pub use engine::{
 pub use features::CausalFeatureBuilder;
 pub use graph::MicroGraph;
 pub use lexical::{LexicalIndex, SupersedeRelation, check_zero_llm_supersede};
+pub use online::{OnlineConfig, OnlineStats, OnlineSteState};
 pub use sproj::Projector;
 pub use storage::{
-    ManagerStats, ResolvedHit, SnapshotInfo, TenantManager, TenantManagerConfig, TenantMeta,
-    WriteOutcome, normalize_namespace,
+    DeleteOutcome, ManagerStats, ResolvedHit, SnapshotInfo, TenantManager, TenantManagerConfig,
+    TenantMeta, WriteOutcome, normalize_namespace,
 };
-pub use wal::{PayloadWal, WalRecord, WalStats, fnv1a_32, fnv1a_64};
+pub use wal::{JournalOp, PayloadWal, WalRecord, WalStats, fnv1a_32, fnv1a_64};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
