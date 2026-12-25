@@ -17,7 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::codec::Codec;
@@ -91,11 +91,38 @@ struct HotEntry {
     last_touch: u64,
 }
 
+type LoadingGate = Arc<(Mutex<bool>, Condvar)>;
+
+struct LoadingGuard<'a> {
+    dir: &'a Mutex<LruDirectory>,
+    ns: String,
+    gate: LoadingGate,
+    armed: bool,
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut d) = self.dir.lock() {
+            d.loading.remove(&self.ns);
+        }
+        let (lock, cvar) = &*self.gate;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 struct LruDirectory {
     clock: u64,
     hot: HashMap<String, HotEntry>,
     /// In-flight evicted tenants currently flushing to disk; rescued immediately on concurrent access!
     evicting: HashMap<String, Arc<SharedTenant>>,
+    /// Single-flight gates preventing concurrent cold-loads of the same namespace.
+    loading: HashMap<String, LoadingGate>,
     lru_order: BTreeSet<(u64, String)>,
     known: HashSet<String>,
 }
@@ -235,6 +262,7 @@ impl TenantManager {
                 clock: 0,
                 hot: HashMap::with_capacity(max_hot.min(1024)),
                 evicting: HashMap::new(),
+                loading: HashMap::new(),
                 lru_order: BTreeSet::new(),
                 known,
             }),
@@ -347,58 +375,84 @@ impl TenantManager {
         victims
     }
 
-    /// Acquire a hot tenant handle (rescuing in-flight evictions or cold-reloading + replaying WAL).
+    /// Acquire a hot tenant handle (rescuing in-flight evictions or single-flight cold-reloading + replaying WAL).
     fn acquire_tenant(
         &self,
         ns: &str,
         create_if_missing: bool,
     ) -> Result<Option<Arc<SharedTenant>>, String> {
-        // Fast path 1: already hot OR currently in-flight evicting (zero TOCTOU!)
-        let fast_hit = {
-            let mut dir = self
-                .dir
-                .lock()
-                .map_err(|_| "tenant dir lock poisoned".to_string())?;
-            if dir.hot.contains_key(ns) {
-                dir.clock = dir.clock.saturating_add(1);
-                let new_ts = dir.clock;
-                if let Some(entry) = dir.hot.get_mut(ns) {
-                    let old_ts = entry.last_touch;
-                    let handle = Arc::clone(&entry.handle);
-                    entry.last_touch = new_ts;
-                    dir.lru_order.remove(&(old_ts, ns.to_string()));
-                    dir.lru_order.insert((new_ts, ns.to_string()));
+        let gate: LoadingGate = loop {
+            let mut wait_gate: Option<LoadingGate> = None;
+            let fast_hit = {
+                let mut dir = self
+                    .dir
+                    .lock()
+                    .map_err(|_| "tenant dir lock poisoned".to_string())?;
+                if dir.hot.contains_key(ns) {
+                    dir.clock = dir.clock.saturating_add(1);
+                    let new_ts = dir.clock;
+                    if let Some(entry) = dir.hot.get_mut(ns) {
+                        let old_ts = entry.last_touch;
+                        let handle = Arc::clone(&entry.handle);
+                        entry.last_touch = new_ts;
+                        dir.lru_order.remove(&(old_ts, ns.to_string()));
+                        dir.lru_order.insert((new_ts, ns.to_string()));
+                        let victims = if dir.hot.len() > self.cfg.max_hot_namespaces {
+                            Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
+                        } else {
+                            Vec::new()
+                        };
+                        Some((handle, victims))
+                    } else {
+                        None
+                    }
+                } else if let Some(ev_handle) = dir.evicting.remove(ns) {
+                    // Rescue in-flight evicting tenant directly into hot (never read stale disk!)
+                    Self::promote_into_hot(&mut dir, ns, Arc::clone(&ev_handle));
                     let victims = if dir.hot.len() > self.cfg.max_hot_namespaces {
                         Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
                     } else {
                         Vec::new()
                     };
-                    Some((handle, victims))
-                } else {
+                    Some((ev_handle, victims))
+                } else if let Some(in_flight) = dir.loading.get(ns) {
+                    wait_gate = Some(Arc::clone(in_flight));
                     None
-                }
-            } else if let Some(ev_handle) = dir.evicting.remove(ns) {
-                // Rescue in-flight evicting tenant directly into hot (never read stale disk!)
-                Self::promote_into_hot(&mut dir, ns, Arc::clone(&ev_handle));
-                let victims = if dir.hot.len() > self.cfg.max_hot_namespaces {
-                    Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
                 } else {
-                    Vec::new()
-                };
-                Some((ev_handle, victims))
-            } else {
-                if !create_if_missing && !dir.known.contains(ns) {
-                    return Ok(None);
+                    if !create_if_missing && !dir.known.contains(ns) {
+                        return Ok(None);
+                    }
+                    let new_gate: LoadingGate = Arc::new((Mutex::new(false), Condvar::new()));
+                    dir.loading.insert(ns.to_string(), Arc::clone(&new_gate));
+                    break new_gate;
                 }
-                None
+            };
+
+            if let Some((handle, victims)) = fast_hit {
+                for (vns, vhandle) in victims {
+                    self.finish_staged_eviction(&vns, vhandle);
+                }
+                return Ok(Some(handle));
+            }
+            if let Some(wg) = wait_gate {
+                let (lock, cvar) = &*wg;
+                if let Ok(mut done) = lock.lock() {
+                    while !*done {
+                        done = match cvar.wait(done) {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                    }
+                }
             }
         };
-        if let Some((handle, victims)) = fast_hit {
-            for (vns, vhandle) in victims {
-                self.finish_staged_eviction(&vns, vhandle);
-            }
-            return Ok(Some(handle));
-        }
+
+        let mut load_guard = LoadingGuard {
+            dir: &self.dir,
+            ns: ns.to_string(),
+            gate: Arc::clone(&gate),
+            armed: true,
+        };
 
         // Cold load or create OUTSIDE global directory lock so other tenants run concurrently.
         let (sharded_snap, sharded_meta) = self.snap_paths(ns);
@@ -496,31 +550,24 @@ impl TenantManager {
             dirty: replayed_any,
         });
 
-        // Insert into hot table and stage excess LRU victims into `dir.evicting` (NEVER absent while dirty!)
+        // Insert into hot table, release single-flight gate, and stage excess LRU victims
         let evicted: Vec<(String, Arc<SharedTenant>)> = {
             let mut dir = self
                 .dir
                 .lock()
                 .map_err(|_| "tenant dir lock poisoned".to_string())?;
-            if dir.hot.contains_key(ns) {
-                dir.clock = dir.clock.saturating_add(1);
-                let new_ts = dir.clock;
-                if let Some(existing) = dir.hot.get_mut(ns) {
-                    let old_ts = existing.last_touch;
-                    let handle = Arc::clone(&existing.handle);
-                    existing.last_touch = new_ts;
-                    dir.lru_order.remove(&(old_ts, ns.to_string()));
-                    dir.lru_order.insert((new_ts, ns.to_string()));
-                    return Ok(Some(handle));
-                }
-            }
-            if let Some(ev_handle) = dir.evicting.remove(ns) {
-                Self::promote_into_hot(&mut dir, ns, Arc::clone(&ev_handle));
-                return Ok(Some(ev_handle));
-            }
+            dir.loading.remove(ns);
+            load_guard.armed = false;
             Self::promote_into_hot(&mut dir, ns, Arc::clone(&new_handle));
             Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
         };
+        {
+            let (lock, cvar) = &*gate;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
+        }
 
         // Flush staged victims OUTSIDE global directory lock, then finalize eviction under lock
         for (vns, vhandle) in evicted {
