@@ -1,5 +1,7 @@
 # sense
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25616830.svg)](https://doi.org/10.5281/zenodo.25616830)
+
 CPU-native bounded memory engine for AI agents.
 
 When an agent runs across long sessions, flat sliding windows drop early user constraints while repeated LLM compaction costs tens of thousands of tokens and stalls for tens of seconds. `sense` keeps persistent memory inside a strict byte budget (for example 4 KB to 32 KB) and runs entirely on CPU without a GPU.
@@ -79,6 +81,23 @@ Point any stdio-compatible MCP client (Antigravity, Claude Code, Cursor) to `pyt
       "args": ["/path/to/sense/python/sense_mcp/server.py", "--budget-bytes", "8192"]
     }
   }
+}
+```
+
+## Paper and citation
+
+Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.5281/zenodo.25616830](https://doi.org/10.5281/zenodo.25616830).
+
+```bibtex
+@misc{bondarev2026sense,
+  author    = {Nikita Bondarev},
+  title     = {{SENSE}: Recoverability-Aware Three-Mode Bounded Memory with 1.58-Bit Ternary Control on {CPU}},
+  year      = {2026},
+  month     = dec,
+  publisher = {Zenodo},
+  version   = {0.3.0},
+  doi       = {10.5281/zenodo.25616830},
+  url       = {https://doi.org/10.5281/zenodo.25616830}
 }
 ```
 
