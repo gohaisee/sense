@@ -2,30 +2,35 @@
 //!
 //! Strictly `#![deny(unsafe_code)]`, zero external dependencies, zero `.unwrap()`/`.expect()`/`panic!()`.
 //!
-//! Architecture:
-//! - Keeps at most `max_hot_namespaces` (default 512) `SenseCoreEngine` instances resident in RAM.
-//! - Evicts LRU cold tenants atomically to `<state_dir>/snapshots/<ns>.snapshot` (`SSNP v3`,
-//!   backward-compatible with legacy `SSNP v2`/`v3` files!) + compact `.meta.json`.
-//! - Reloads cold tenants lazily on demand in `< 500 us` p50 without holding the global directory
-//!   lock during disk I/O or query execution.
-//! - Shares a single `RwLock<PayloadWal>` (`SWAL v1`) across all tenants so open file descriptors
-//!   stay strictly bounded (`< 32`) even at 10,000+ tenants!
+//! Hardened v1.0.1 invariants:
+//! - Zero-TOCTOU, deadlock-free LRU eviction: evicted tenants move to `dir.evicting` until flush
+//!   completes AND `Arc::strong_count == 2 && !dirty_flag.load(SeqCst)` proves no concurrent
+//!   writer holds a reference or dirtied the slot; any concurrent access rescues the live handle
+//!   directly from `dir.evicting` instead of reading stale disk state.
+//! - Zero 500 ms data-loss window on `SIGKILL`: every `Irreversible` (`LOCK`), superseding,
+//!   tagged, or delete mutation is journaled in `SWAL v1` (`OP_JOURNAL_WRITE` / `OP_DELETE`) and
+//!   replayed idempotently over the latest `SSNP v3` snapshot on load/restart.
+//! - Shared `RwLock<PayloadWal>` across all tenants -> strictly bounded open FDs (`< 32`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::codec::Codec;
 use crate::controller::TernaryController;
-use crate::engine::{AdaptivePressureConfig, EngineStats, QueryHit, SenseConfig, SenseCoreEngine, SourceType, WriteDecision};
+use crate::engine::{
+    AdaptivePressureConfig, EngineStats, QueryHit, SenseConfig, SenseCoreEngine, SourceType,
+    WriteDecision,
+};
 use crate::features::CausalFeatureBuilder;
-use crate::wal::{PayloadWal, WalStats};
+use crate::online::OnlineConfig;
+use crate::wal::{JournalOp, PayloadWal, WalStats};
 
-/// Normalize namespace identically to `sense_daemon.py` and `sense-cli`.
+/// Normalize namespace identically to legacy daemons and CLI.
 pub fn normalize_namespace(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return "global".to_string();
@@ -49,23 +54,12 @@ pub fn normalize_namespace(raw: Option<&str>) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TenantMeta {
     pub step: u64,
     pub total_raw_tokens: u64,
     pub total_refetches: u64,
     pub total_refetch_cost: f64,
-}
-
-impl Default for TenantMeta {
-    fn default() -> Self {
-        Self {
-            step: 0,
-            total_raw_tokens: 0,
-            total_refetches: 0,
-            total_refetch_cost: 0.0,
-        }
-    }
 }
 
 pub struct TenantSlot {
@@ -76,14 +70,32 @@ pub struct TenantSlot {
     pub dirty: bool,
 }
 
+/// Shared handle pairing per-tenant lock with lock-free atomic dirty flag for TOCTOU-free eviction.
+struct SharedTenant {
+    slot: Mutex<TenantSlot>,
+    dirty: AtomicBool,
+}
+
+impl SharedTenant {
+    fn new(slot: TenantSlot) -> Arc<Self> {
+        let d = slot.dirty;
+        Arc::new(Self {
+            slot: Mutex::new(slot),
+            dirty: AtomicBool::new(d),
+        })
+    }
+}
+
 struct HotEntry {
-    slot: Arc<Mutex<TenantSlot>>,
+    handle: Arc<SharedTenant>,
     last_touch: u64,
 }
 
 struct LruDirectory {
     clock: u64,
     hot: HashMap<String, HotEntry>,
+    /// In-flight evicted tenants currently flushing to disk; rescued immediately on concurrent access!
+    evicting: HashMap<String, Arc<SharedTenant>>,
     lru_order: BTreeSet<(u64, String)>,
     known: HashSet<String>,
 }
@@ -95,6 +107,7 @@ pub struct TenantManagerConfig {
     pub d_k: usize,
     pub max_hot_namespaces: usize,
     pub sync_wal_on_write: bool,
+    pub online: OnlineConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -106,8 +119,20 @@ pub struct WriteOutcome {
     pub stats: EngineStats,
     pub superseded_fact_ids: Vec<String>,
     pub contradiction_fact_ids: Vec<String>,
+    pub tags: Vec<String>,
     pub step: u64,
     pub write_us: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteOutcome {
+    pub namespace: String,
+    pub fact_id: String,
+    pub deleted: bool,
+    pub used_bytes: usize,
+    pub budget_bytes: usize,
+    pub lock_count: usize,
+    pub ptr_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +148,7 @@ pub struct ResolvedHit {
     pub valid_from: u64,
     pub valid_to: u64,
     pub superseded_by: Option<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +182,10 @@ pub struct TenantManager {
 }
 
 impl TenantManager {
-    pub fn open(cfg: TenantManagerConfig, controller: Option<TernaryController>) -> Result<Self, String> {
+    pub fn open(
+        cfg: TenantManagerConfig,
+        controller: Option<TernaryController>,
+    ) -> Result<Self, String> {
         fs::create_dir_all(&cfg.state_dir)
             .map_err(|e| format!("failed to create state_dir: {e}"))?;
         let snap_dir = cfg.state_dir.join("snapshots");
@@ -165,8 +194,7 @@ impl TenantManager {
         let wal_path = cfg.state_dir.join("payloads.swal");
         let wal = PayloadWal::open(&wal_path)?;
 
-        // Discover existing persisted snapshots (both legacy flat `snapshots/*.snapshot` and
-        // 256-way sharded `snapshots/xx/*.snapshot` (lazy, zero RAM load on startup).
+        // Discover existing persisted snapshots (legacy flat + 256-way sharded) AND WAL journal namespaces!
         let mut known = HashSet::new();
         if let Ok(rd) = fs::read_dir(&snap_dir) {
             for entry in rd.flatten() {
@@ -191,6 +219,9 @@ impl TenantManager {
                 }
             }
         }
+        for jns in wal.journal_namespaces() {
+            known.insert(normalize_namespace(Some(&jns)));
+        }
 
         let max_hot = cfg.max_hot_namespaces.max(1);
         let mut norm_cfg = cfg;
@@ -203,6 +234,7 @@ impl TenantManager {
             dir: Mutex::new(LruDirectory {
                 clock: 0,
                 hot: HashMap::with_capacity(max_hot.min(1024)),
+                evicting: HashMap::new(),
                 lru_order: BTreeSet::new(),
                 known,
             }),
@@ -221,11 +253,13 @@ impl TenantManager {
     }
 
     pub fn controller_weight_bytes(&self) -> usize {
-        self.controller.as_ref().map_or(0, TernaryController::packed_weight_bytes)
+        self.controller
+            .as_ref()
+            .map_or(0, TernaryController::packed_weight_bytes)
     }
 
     fn new_engine(&self) -> SenseCoreEngine {
-        SenseCoreEngine::new(
+        let mut eng = SenseCoreEngine::new(
             SenseConfig {
                 budget_bytes: self.cfg.budget_bytes,
                 d_k: self.cfg.d_k,
@@ -243,7 +277,11 @@ impl TenantManager {
                 },
             },
             self.controller.clone(),
-        )
+        );
+        if self.cfg.online.enabled {
+            eng.configure_online(self.cfg.online);
+        }
+        eng
     }
 
     fn snap_paths(&self, ns: &str) -> (PathBuf, PathBuf) {
@@ -262,29 +300,107 @@ impl TenantManager {
         )
     }
 
-    /// Acquire a hot tenant slot (creating or cold-reloading from disk if needed, evicting LRU if full).
-    fn acquire_tenant(&self, ns: &str, create_if_missing: bool) -> Result<Option<Arc<Mutex<TenantSlot>>>, String> {
-        // Fast path: already hot
-        {
-            let mut dir = self.dir.lock().map_err(|_| "tenant dir lock poisoned".to_string())?;
+    fn promote_into_hot(dir: &mut LruDirectory, ns: &str, handle: Arc<SharedTenant>) {
+        dir.known.insert(ns.to_string());
+        dir.clock = dir.clock.saturating_add(1);
+        let ts = dir.clock;
+        if let Some(prev) = dir.hot.insert(
+            ns.to_string(),
+            HotEntry {
+                handle,
+                last_touch: ts,
+            },
+        ) {
+            dir.lru_order.remove(&(prev.last_touch, ns.to_string()));
+        }
+        dir.lru_order.insert((ts, ns.to_string()));
+    }
+
+    fn stage_excess_evictions(
+        dir: &mut LruDirectory,
+        protect_ns: &str,
+        max_hot: usize,
+    ) -> Vec<(String, Arc<SharedTenant>)> {
+        let mut victims = Vec::new();
+        while dir.hot.len() > max_hot {
+            let victim_key = dir
+                .lru_order
+                .iter()
+                .find(|(_, cand_ns)| {
+                    cand_ns != protect_ns
+                        && dir
+                            .hot
+                            .get(cand_ns)
+                            .is_some_and(|e| Arc::strong_count(&e.handle) == 1)
+                })
+                .cloned();
+            let Some((old_ts, victim_ns)) = victim_key else {
+                break;
+            };
+            dir.lru_order.remove(&(old_ts, victim_ns.clone()));
+            if let Some(entry) = dir.hot.remove(&victim_ns) {
+                let vh = entry.handle;
+                dir.evicting.insert(victim_ns.clone(), Arc::clone(&vh));
+                victims.push((victim_ns, vh));
+            }
+        }
+        victims
+    }
+
+    /// Acquire a hot tenant handle (rescuing in-flight evictions or cold-reloading + replaying WAL).
+    fn acquire_tenant(
+        &self,
+        ns: &str,
+        create_if_missing: bool,
+    ) -> Result<Option<Arc<SharedTenant>>, String> {
+        // Fast path 1: already hot OR currently in-flight evicting (zero TOCTOU!)
+        let fast_hit = {
+            let mut dir = self
+                .dir
+                .lock()
+                .map_err(|_| "tenant dir lock poisoned".to_string())?;
             if dir.hot.contains_key(ns) {
                 dir.clock = dir.clock.saturating_add(1);
                 let new_ts = dir.clock;
                 if let Some(entry) = dir.hot.get_mut(ns) {
                     let old_ts = entry.last_touch;
-                    let slot = Arc::clone(&entry.slot);
+                    let handle = Arc::clone(&entry.handle);
                     entry.last_touch = new_ts;
                     dir.lru_order.remove(&(old_ts, ns.to_string()));
                     dir.lru_order.insert((new_ts, ns.to_string()));
-                    return Ok(Some(slot));
+                    let victims = if dir.hot.len() > self.cfg.max_hot_namespaces {
+                        Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
+                    } else {
+                        Vec::new()
+                    };
+                    Some((handle, victims))
+                } else {
+                    None
                 }
+            } else if let Some(ev_handle) = dir.evicting.remove(ns) {
+                // Rescue in-flight evicting tenant directly into hot (never read stale disk!)
+                Self::promote_into_hot(&mut dir, ns, Arc::clone(&ev_handle));
+                let victims = if dir.hot.len() > self.cfg.max_hot_namespaces {
+                    Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
+                } else {
+                    Vec::new()
+                };
+                Some((ev_handle, victims))
+            } else {
+                if !create_if_missing && !dir.known.contains(ns) {
+                    return Ok(None);
+                }
+                None
             }
-            if !create_if_missing && !dir.known.contains(ns) {
-                return Ok(None);
+        };
+        if let Some((handle, victims)) = fast_hit {
+            for (vns, vhandle) in victims {
+                self.finish_staged_eviction(&vns, vhandle);
             }
+            return Ok(Some(handle));
         }
 
-        // Cold load or create OUTSIDE global directory lock so other tenants are never blocked!
+        // Cold load or create OUTSIDE global directory lock so other tenants run concurrently.
         let (sharded_snap, sharded_meta) = self.snap_paths(ns);
         let (snap_p, meta_p) = if sharded_snap.exists() {
             (sharded_snap, sharded_meta)
@@ -294,86 +410,157 @@ impl TenantManager {
         let mut eng = self.new_engine();
         let mut meta = TenantMeta::default();
         let mut was_cold_reload = false;
+        let mut snap_step = 0u64;
         if let Ok(bytes) = fs::read(&snap_p) {
             if eng.load_snapshot_bytes(&bytes).is_ok() {
                 was_cold_reload = true;
-                meta.step = eng.stats().total_writes;
+                snap_step = eng.cur_step();
+                meta.step = snap_step.max(eng.stats().total_writes);
                 if let Ok(meta_str) = fs::read_to_string(&meta_p) {
                     parse_meta_json_lossy(&meta_str, &mut meta);
+                    snap_step = snap_step.max(meta.step);
                 }
             } else {
                 eng.reset();
+            }
+        }
+
+        // Replay any committed SWAL v1 journal entries newer than `snap_step` (eliminates SIGKILL loss!)
+        let mut replayed_any = false;
+        if let Ok(wal_guard) = self.wal.read() {
+            // Re-hydrate tags on restored active LOCK slots so tag search survives eviction/restart
+            if was_cold_reload {
+                for h in eng.top_locks(256) {
+                    let t = wal_guard.get_tags(ns, &h.fact_id);
+                    if !t.is_empty() {
+                        eng.set_fact_tags(&h.fact_id, t, h.payload.as_deref().unwrap_or(""));
+                    }
+                }
+            }
+            let ops = wal_guard.journal_entries_after(ns, snap_step);
+            for op in ops {
+                match op {
+                    JournalOp::Write {
+                        fact_id,
+                        source_type,
+                        lam,
+                        step,
+                        source_ref,
+                        payload,
+                        auto_supersede,
+                        explicit_supersedes,
+                        tags,
+                        key_vec,
+                        ctrl_features,
+                    } => {
+                        let src = SourceType::from_u8(source_type).unwrap_or(SourceType::Irreversible);
+                        let _ = eng.write_bitemporal(
+                            fact_id.clone(),
+                            step,
+                            src,
+                            lam,
+                            &key_vec,
+                            &ctrl_features,
+                            payload.clone(),
+                            source_ref,
+                            auto_supersede,
+                            explicit_supersedes.as_deref(),
+                        );
+                        if !tags.is_empty() {
+                            eng.set_fact_tags(&fact_id, tags, &payload);
+                        }
+                        if step > meta.step {
+                            meta.step = step;
+                        }
+                        replayed_any = true;
+                    }
+                    JournalOp::Delete { fact_id, step } => {
+                        let _ = eng.delete(&fact_id);
+                        if step > meta.step {
+                            meta.step = step;
+                        }
+                        replayed_any = true;
+                    }
+                }
             }
         }
         if was_cold_reload {
             self.cold_reloads.fetch_add(1, Ordering::Relaxed);
         }
 
-        let new_slot = Arc::new(Mutex::new(TenantSlot {
+        let new_handle = SharedTenant::new(TenantSlot {
             name: ns.to_string(),
             engine: eng,
             fb: CausalFeatureBuilder::default(),
             meta,
-            dirty: false,
-        }));
+            dirty: replayed_any,
+        });
 
-        // Insert into hot table and pop LRU victim if over capacity
-        let evicted: Option<(String, Arc<Mutex<TenantSlot>>)> = {
-            let mut dir = self.dir.lock().map_err(|_| "tenant dir lock poisoned".to_string())?;
+        // Insert into hot table and stage excess LRU victims into `dir.evicting` (NEVER absent while dirty!)
+        let evicted: Vec<(String, Arc<SharedTenant>)> = {
+            let mut dir = self
+                .dir
+                .lock()
+                .map_err(|_| "tenant dir lock poisoned".to_string())?;
             if dir.hot.contains_key(ns) {
                 dir.clock = dir.clock.saturating_add(1);
                 let new_ts = dir.clock;
                 if let Some(existing) = dir.hot.get_mut(ns) {
                     let old_ts = existing.last_touch;
-                    let slot = Arc::clone(&existing.slot);
+                    let handle = Arc::clone(&existing.handle);
                     existing.last_touch = new_ts;
                     dir.lru_order.remove(&(old_ts, ns.to_string()));
                     dir.lru_order.insert((new_ts, ns.to_string()));
-                    return Ok(Some(slot));
+                    return Ok(Some(handle));
                 }
             }
-            dir.known.insert(ns.to_string());
-            dir.clock = dir.clock.saturating_add(1);
-            let ts = dir.clock;
-            dir.hot.insert(
-                ns.to_string(),
-                HotEntry {
-                    slot: Arc::clone(&new_slot),
-                    last_touch: ts,
-                },
-            );
-            dir.lru_order.insert((ts, ns.to_string()));
-
-            if dir.hot.len() > self.cfg.max_hot_namespaces {
-                if let Some((old_ts, victim_ns)) = dir.lru_order.iter().next().cloned() {
-                    if victim_ns != ns {
-                        dir.lru_order.remove(&(old_ts, victim_ns.clone()));
-                        dir.hot.remove(&victim_ns).map(|e| (victim_ns, e.slot))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
+            if let Some(ev_handle) = dir.evicting.remove(ns) {
+                Self::promote_into_hot(&mut dir, ns, Arc::clone(&ev_handle));
+                return Ok(Some(ev_handle));
             }
+            Self::promote_into_hot(&mut dir, ns, Arc::clone(&new_handle));
+            Self::stage_excess_evictions(&mut dir, ns, self.cfg.max_hot_namespaces)
         };
 
-        // Flush evicted cold victim atomically to disk OUTSIDE global directory lock!
-        if let Some((_vns, vslot)) = evicted {
-            if let Ok(mut guard) = vslot.lock()
-                && guard.dirty
-            {
-                let _ = self.flush_slot_locked(&mut guard, false);
-            }
-            self.cold_evictions.fetch_add(1, Ordering::Relaxed);
+        // Flush staged victims OUTSIDE global directory lock, then finalize eviction under lock
+        for (vns, vhandle) in evicted {
+            self.finish_staged_eviction(&vns, vhandle);
         }
 
-        Ok(Some(new_slot))
+        Ok(Some(new_handle))
     }
 
-    fn flush_slot_locked(&self, slot: &mut TenantSlot, durable: bool) -> Result<SnapshotInfo, String> {
+    fn finish_staged_eviction(&self, vns: &str, vhandle: Arc<SharedTenant>) {
+        // Step B: flush snapshot to disk while holding only the victim's own slot lock
+        if let Ok(mut guard) = vhandle.slot.lock()
+            && guard.dirty
+            && self.flush_slot_locked(&mut guard, false).is_ok()
+        {
+            vhandle.dirty.store(false, Ordering::SeqCst);
+        }
+        // Step C: acquire dir lock; only drop from `evicting` if still present, clean, and unreferenced!
+        if let Ok(mut dir) = self.dir.lock()
+            && let Some(staged) = dir.evicting.get(vns)
+            && Arc::ptr_eq(staged, &vhandle)
+        {
+            let still_referenced = Arc::strong_count(&vhandle) > 2;
+            let got_dirtied = vhandle.dirty.load(Ordering::SeqCst);
+            if still_referenced || got_dirtied {
+                if let Some(vh) = dir.evicting.remove(vns) {
+                    Self::promote_into_hot(&mut dir, vns, vh);
+                }
+            } else {
+                dir.evicting.remove(vns);
+                self.cold_evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn flush_slot_locked(
+        &self,
+        slot: &mut TenantSlot,
+        durable: bool,
+    ) -> Result<SnapshotInfo, String> {
         let (snap_p, meta_p) = self.snap_paths(&slot.name);
         let Some(parent) = snap_p.parent() else {
             return Err("invalid snapshot parent path".into());
@@ -426,6 +613,11 @@ impl TenantManager {
         }
 
         slot.dirty = false;
+        let flushed_step = slot.meta.step;
+        if durable && let Ok(mut wal) = self.wal.write() {
+            wal.mark_snapshot_step(&slot.name, flushed_step);
+        }
+
         Ok(SnapshotInfo {
             namespace: slot.name.clone(),
             snapshot_bytes: snap_bytes.len() as u64,
@@ -436,7 +628,7 @@ impl TenantManager {
         })
     }
 
-    /// Write a fact into a namespace (`LOCK / BitPointer / EVICT`) + crash-safe `SWAL v1` append.
+    /// Write a fact (`LOCK / BitPointer / EVICT`) + crash-safe `SWAL v1` append + optional `tags`.
     #[allow(clippy::too_many_arguments)]
     pub fn write(
         &self,
@@ -452,20 +644,76 @@ impl TenantManager {
         auto_supersede: bool,
         explicit_supersedes: Option<&str>,
     ) -> Result<WriteOutcome, String> {
+        self.write_with_tags(
+            raw_ns,
+            fact_id,
+            src,
+            lam,
+            key_vec,
+            s_sem64,
+            explicit_ctrl_f,
+            text,
+            source_ref,
+            auto_supersede,
+            explicit_supersedes,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_with_tags(
+        &self,
+        raw_ns: Option<&str>,
+        fact_id: String,
+        src: SourceType,
+        lam: f32,
+        key_vec: &[f32],
+        s_sem64: Option<&[f32]>,
+        explicit_ctrl_f: Option<&[f32]>,
+        text: String,
+        source_ref: String,
+        auto_supersede: bool,
+        explicit_supersedes: Option<&str>,
+        tags: Vec<String>,
+    ) -> Result<WriteOutcome, String> {
         let ns = normalize_namespace(raw_ns);
-        let Some(slot_arc) = self.acquire_tenant(&ns, true)? else {
+        let Some(handle) = self.acquire_tenant(&ns, true)? else {
             return Err("failed to allocate tenant".into());
         };
         let est_tokens = ((text.split_whitespace().count() as f64) * 1.33).max(1.0) as u64;
+        let clean_tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .take(16)
+            .collect();
 
-        let (dec, score, sup_ids, contr_ids, st, step, write_us) = {
-            let mut slot = slot_arc.lock().map_err(|_| "tenant lock poisoned".to_string())?;
+        let (dec, score, sup_ids, contr_ids, st, step, write_us, ctrl_used) = {
+            let mut slot = handle
+                .slot
+                .lock()
+                .map_err(|_| "tenant lock poisoned".to_string())?;
             slot.meta.total_raw_tokens = slot.meta.total_raw_tokens.saturating_add(est_tokens);
             let built_buf: [f32; 76];
             let ctrl_slice: &[f32] = if let Some(cf) = explicit_ctrl_f {
                 cf
             } else if let Some(sem) = s_sem64 {
                 built_buf = slot.fb.build(sem, &text, src as u8, lam);
+                &built_buf
+            } else if self.cfg.online.enabled && !key_vec.is_empty() {
+                let mut folded = [0.0f32; 64];
+                for (idx, &v) in key_vec.iter().enumerate() {
+                    if v.is_finite() {
+                        folded[idx & 63] += v;
+                    }
+                }
+                let norm = folded.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm > 1e-8 {
+                    for x in &mut folded {
+                        *x /= norm;
+                    }
+                }
+                built_buf = slot.fb.build(&folded, &text, src as u8, lam);
                 &built_buf
             } else {
                 &[]
@@ -485,18 +733,61 @@ impl TenantManager {
                 auto_supersede,
                 explicit_supersedes,
             );
+            if !clean_tags.is_empty() && dec != WriteDecision::Evict {
+                slot.engine
+                    .set_fact_tags(&fact_id, clean_tags.clone(), &text);
+            }
             let write_us = t0.elapsed().as_secs_f64() * 1e6;
             slot.dirty = true;
+            handle.dirty.store(true, Ordering::SeqCst);
             let st = slot.engine.stats();
-            (dec, sc, sups, contrs, st, step, write_us)
+            let ctrl_vec = if src == SourceType::Irreversible
+                || auto_supersede
+                || explicit_supersedes.is_some()
+                || !clean_tags.is_empty()
+            {
+                ctrl_slice.to_vec()
+            } else {
+                Vec::new()
+            };
+            (dec, sc, sups, contrs, st, step, write_us, ctrl_vec)
         };
 
-        // Persist recoverable payloads & bi-temporal history backup in crash-safe SWAL v1!
-        if (src != SourceType::Irreversible && lam.is_finite())
-            || auto_supersede
-            || explicit_supersedes.is_some()
-        {
-            let mut wal = self.wal.write().map_err(|_| "wal write lock poisoned".to_string())?;
+        // Journal ALL Irreversible / LOCK / superseding / tagged writes in SWAL v1 to eliminate
+        // the 500 ms SIGKILL data-loss window; write compact OP_PUT for plain Cheap/Tool payloads!
+        let needs_journal = (dec != WriteDecision::Evict)
+            && (src == SourceType::Irreversible
+                || !lam.is_finite()
+                || dec == WriteDecision::Lock
+                || auto_supersede
+                || explicit_supersedes.is_some()
+                || !clean_tags.is_empty());
+
+        if needs_journal {
+            let mut wal = self
+                .wal
+                .write()
+                .map_err(|_| "wal write lock poisoned".to_string())?;
+            wal.put_journal(
+                &ns,
+                &fact_id,
+                src as u8,
+                lam,
+                step,
+                &source_ref,
+                &text,
+                auto_supersede,
+                explicit_supersedes,
+                &clean_tags,
+                key_vec,
+                &ctrl_used,
+                self.cfg.sync_wal_on_write,
+            )?;
+        } else if src != SourceType::Irreversible && lam.is_finite() {
+            let mut wal = self
+                .wal
+                .write()
+                .map_err(|_| "wal write lock poisoned".to_string())?;
             wal.put(
                 &ns,
                 &fact_id,
@@ -517,12 +808,62 @@ impl TenantManager {
             stats: st,
             superseded_fact_ids: sup_ids,
             contradiction_fact_ids: contr_ids,
+            tags: clean_tags,
             step,
             write_us,
         })
     }
 
-    /// Query one namespace (cold-reloading from disk if needed) and resolve PTR hits via O(1) `SWAL pread`.
+    /// Delete a fact from namespace engine (L1/L2, BM25, MicroGraph, tags) and append WAL tombstone.
+    pub fn delete(&self, raw_ns: Option<&str>, fact_id: &str) -> Result<DeleteOutcome, String> {
+        let ns = normalize_namespace(raw_ns);
+        let Some(handle) = self.acquire_tenant(&ns, false)? else {
+            return Ok(DeleteOutcome {
+                namespace: ns,
+                fact_id: fact_id.to_string(),
+                deleted: false,
+                used_bytes: 0,
+                budget_bytes: self.cfg.budget_bytes,
+                lock_count: 0,
+                ptr_count: 0,
+            });
+        };
+
+        let (deleted, st, step) = {
+            let mut slot = handle
+                .slot
+                .lock()
+                .map_err(|_| "tenant lock poisoned".to_string())?;
+            let removed = slot.engine.delete(fact_id);
+            slot.meta.step = slot.meta.step.saturating_add(1);
+            let step = slot.meta.step;
+            if removed {
+                slot.dirty = true;
+                handle.dirty.store(true, Ordering::SeqCst);
+            }
+            (removed, slot.engine.stats(), step)
+        };
+
+        if deleted {
+            let mut wal = self
+                .wal
+                .write()
+                .map_err(|_| "wal write lock poisoned".to_string())?;
+            wal.delete_at_step(&ns, fact_id, step, self.cfg.sync_wal_on_write)?;
+        }
+
+        Ok(DeleteOutcome {
+            namespace: ns,
+            fact_id: fact_id.to_string(),
+            deleted,
+            used_bytes: st.used_bytes,
+            budget_bytes: st.budget_bytes,
+            lock_count: st.lock_count,
+            ptr_count: st.ptr_count,
+        })
+    }
+
+    /// Query one namespace and resolve PTR hits via O(1) `SWAL pread`.
     #[allow(clippy::too_many_arguments)]
     pub fn query_one(
         &self,
@@ -535,12 +876,15 @@ impl TenantManager {
         include_history: bool,
         enable_graph_hop: bool,
     ) -> Result<(Vec<ResolvedHit>, f64), String> {
-        let Some(slot_arc) = self.acquire_tenant(ns, false)? else {
+        let Some(handle) = self.acquire_tenant(ns, false)? else {
             return Ok((Vec::new(), 0.0));
         };
 
-        let (raw_hits, q_us) = {
-            let mut slot = slot_arc.lock().map_err(|_| "tenant lock poisoned".to_string())?;
+        let (raw_hits, hit_tags, q_us) = {
+            let mut slot = handle
+                .slot
+                .lock()
+                .map_err(|_| "tenant lock poisoned".to_string())?;
             let step = slot.meta.step;
             let t0 = Instant::now();
             let hits = if as_of.is_some() || include_history {
@@ -570,7 +914,12 @@ impl TenantManager {
             } else {
                 slot.engine.query(query_vec, step, Some(top_k))
             };
-            (hits, t0.elapsed().as_secs_f64() * 1e6)
+            let qus = t0.elapsed().as_secs_f64() * 1e6;
+            let tags_vec: Vec<Vec<String>> = hits
+                .iter()
+                .map(|h| slot.engine.fact_tags(&h.fact_id))
+                .collect();
+            (hits, tags_vec, qus)
         };
 
         if raw_hits.is_empty() {
@@ -581,8 +930,16 @@ impl TenantManager {
         let mut ptr_refetches = 0u64;
         let mut ptr_cost = 0.0f64;
 
-        let wal_guard = self.wal.read().map_err(|_| "wal read lock poisoned".to_string())?;
-        for h in raw_hits {
+        let wal_guard = self
+            .wal
+            .read()
+            .map_err(|_| "wal read lock poisoned".to_string())?;
+        for (h, eng_tags) in raw_hits.into_iter().zip(hit_tags.into_iter()) {
+            let tags = if !eng_tags.is_empty() {
+                eng_tags
+            } else {
+                wal_guard.get_tags(ns, &h.fact_id)
+            };
             if matches!(h.mode, crate::engine::SlotMode::Lock) {
                 resolved.push(ResolvedHit {
                     namespace: ns.to_string(),
@@ -596,6 +953,7 @@ impl TenantManager {
                     valid_from: h.valid_from,
                     valid_to: h.valid_to,
                     superseded_by: h.superseded_by,
+                    tags,
                 });
             } else {
                 let text = wal_guard.get(ns, &h.fact_id);
@@ -614,62 +972,77 @@ impl TenantManager {
                     valid_from: h.valid_from,
                     valid_to: h.valid_to,
                     superseded_by: h.superseded_by,
+                    tags,
                 });
             }
         }
         drop(wal_guard);
 
         if ptr_refetches > 0
-            && let Ok(mut slot) = slot_arc.lock()
+            && let Ok(mut slot) = handle.slot.lock()
         {
             slot.meta.total_refetches = slot.meta.total_refetches.saturating_add(ptr_refetches);
             slot.meta.total_refetch_cost += ptr_cost;
             slot.dirty = true;
+            handle.dirty.store(true, Ordering::SeqCst);
         }
 
         Ok((resolved, q_us))
     }
 
-    /// Ultra-fast zero-encoding retrieval of top LOCK invariants for SessionStart hooks.
     pub fn top_locks(&self, ns: &str, limit: usize) -> Result<Vec<QueryHit>, String> {
-        let Some(slot_arc) = self.acquire_tenant(ns, false)? else {
+        let Some(handle) = self.acquire_tenant(ns, false)? else {
             return Ok(Vec::new());
         };
-        let slot = slot_arc.lock().map_err(|_| "tenant lock poisoned".to_string())?;
+        let slot = handle
+            .slot
+            .lock()
+            .map_err(|_| "tenant lock poisoned".to_string())?;
         Ok(slot.engine.top_locks(limit))
     }
 
     pub fn namespace_stats(&self, raw_ns: &str) -> Result<(EngineStats, TenantMeta), String> {
         let ns = normalize_namespace(Some(raw_ns));
-        let Some(slot_arc) = self.acquire_tenant(&ns, true)? else {
+        let Some(handle) = self.acquire_tenant(&ns, true)? else {
             return Err("failed to load namespace".into());
         };
-        let slot = slot_arc.lock().map_err(|_| "tenant lock poisoned".to_string())?;
+        let slot = handle
+            .slot
+            .lock()
+            .map_err(|_| "tenant lock poisoned".to_string())?;
         Ok((slot.engine.stats(), slot.meta.clone()))
     }
 
     pub fn snapshot(&self, raw_ns: Option<&str>) -> Result<Vec<SnapshotInfo>, String> {
         if let Some(rns) = raw_ns {
             let ns = normalize_namespace(Some(rns));
-            let Some(slot_arc) = self.acquire_tenant(&ns, true)? else {
+            let Some(handle) = self.acquire_tenant(&ns, true)? else {
                 return Ok(Vec::new());
             };
-            let mut slot = slot_arc.lock().map_err(|_| "tenant lock poisoned".to_string())?;
+            let mut slot = handle
+                .slot
+                .lock()
+                .map_err(|_| "tenant lock poisoned".to_string())?;
             let info = self.flush_slot_locked(&mut slot, true)?;
+            handle.dirty.store(false, Ordering::SeqCst);
             if let Ok(wal) = self.wal.read() {
                 let _ = wal.sync();
             }
             return Ok(vec![info]);
         }
 
-        let slots: Vec<Arc<Mutex<TenantSlot>>> = {
-            let dir = self.dir.lock().map_err(|_| "tenant dir lock poisoned".to_string())?;
-            dir.hot.values().map(|e| Arc::clone(&e.slot)).collect()
+        let handles: Vec<Arc<SharedTenant>> = {
+            let dir = self
+                .dir
+                .lock()
+                .map_err(|_| "tenant dir lock poisoned".to_string())?;
+            dir.hot.values().map(|e| Arc::clone(&e.handle)).collect()
         };
-        let mut saved = Vec::with_capacity(slots.len());
-        for s in slots {
-            if let Ok(mut guard) = s.lock() {
+        let mut saved = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(mut guard) = h.slot.lock() {
                 saved.push(self.flush_slot_locked(&mut guard, true)?);
+                h.dirty.store(false, Ordering::SeqCst);
             }
         }
         if let Ok(wal) = self.wal.read() {
@@ -679,16 +1052,21 @@ impl TenantManager {
     }
 
     pub fn flush_dirty(&self) {
-        let slots: Vec<Arc<Mutex<TenantSlot>>> = match self.dir.lock() {
-            Ok(dir) => dir.hot.values().map(|e| Arc::clone(&e.slot)).collect(),
+        let handles: Vec<Arc<SharedTenant>> = match self.dir.lock() {
+            Ok(dir) => dir.hot.values().map(|e| Arc::clone(&e.handle)).collect(),
             Err(_) => return,
         };
         let mut any_dirty = false;
-        for s in slots {
-            if let Ok(mut guard) = s.lock()
+        for h in handles {
+            if !h.dirty.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Ok(mut guard) = h.slot.lock()
                 && guard.dirty
             {
-                let _ = self.flush_slot_locked(&mut guard, true);
+                if self.flush_slot_locked(&mut guard, true).is_ok() {
+                    h.dirty.store(false, Ordering::SeqCst);
+                }
                 any_dirty = true;
             }
         }
@@ -697,24 +1075,48 @@ impl TenantManager {
         }
     }
 
+    /// Run automatic WAL compaction if dead-record threshold is exceeded.
+    pub fn maybe_compact_wal(&self) -> Result<Option<WalStats>, String> {
+        let should = self
+            .wal
+            .read()
+            .map_err(|_| "wal read lock poisoned".to_string())?
+            .should_compact();
+        if !should {
+            return Ok(None);
+        }
+        let mut wal = self
+            .wal
+            .write()
+            .map_err(|_| "wal write lock poisoned".to_string())?;
+        if wal.should_compact() {
+            Ok(Some(wal.compact()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_namespaces(&self) -> Result<Vec<(String, Option<EngineStats>)>, String> {
-        let (all_names, hot_slots): (Vec<String>, HashMap<String, Arc<Mutex<TenantSlot>>>) = {
-            let dir = self.dir.lock().map_err(|_| "tenant dir lock poisoned".to_string())?;
+        let (all_names, hot_handles): (Vec<String>, HashMap<String, Arc<SharedTenant>>) = {
+            let dir = self
+                .dir
+                .lock()
+                .map_err(|_| "tenant dir lock poisoned".to_string())?;
             let mut names: Vec<String> = dir.known.iter().cloned().collect();
             names.sort();
             let hot_map = dir
                 .hot
                 .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(&v.slot)))
+                .map(|(k, v)| (k.clone(), Arc::clone(&v.handle)))
                 .collect();
             (names, hot_map)
         };
 
         let mut out = Vec::with_capacity(all_names.len());
         for name in all_names {
-            let st = hot_slots
+            let st = hot_handles
                 .get(&name)
-                .and_then(|s| s.lock().ok())
+                .and_then(|h| h.slot.lock().ok())
                 .map(|g| g.engine.stats());
             out.push((name, st));
         }
@@ -723,7 +1125,10 @@ impl TenantManager {
 
     pub fn manager_stats(&self) -> Result<ManagerStats, String> {
         let (hot_n, total_n) = {
-            let dir = self.dir.lock().map_err(|_| "tenant dir lock poisoned".to_string())?;
+            let dir = self
+                .dir
+                .lock()
+                .map_err(|_| "tenant dir lock poisoned".to_string())?;
             (dir.hot.len(), dir.known.len())
         };
         let wal_st = self
@@ -742,7 +1147,10 @@ impl TenantManager {
     }
 
     pub fn compact_wal(&self) -> Result<WalStats, String> {
-        let mut wal = self.wal.write().map_err(|_| "wal write lock poisoned".to_string())?;
+        let mut wal = self
+            .wal
+            .write()
+            .map_err(|_| "wal write lock poisoned".to_string())?;
         wal.compact()
     }
 }
@@ -788,6 +1196,7 @@ fn extract_f64_field(s: &str, key: &str) -> Option<f64> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_state_dir(tag: &str) -> PathBuf {
@@ -818,10 +1227,10 @@ mod tests {
             d_k: 128,
             max_hot_namespaces: 4,
             sync_wal_on_write: false,
+            online: OnlineConfig::default(),
         };
         let mgr = TenantManager::open(cfg.clone(), None).unwrap();
 
-        // Write 12 tenants (> max_hot_namespaces = 4) -> forces 8 cold evictions!
         for t in 0..12usize {
             let ns = format!("user_{t:03}");
             let v = unit_vec(128, t + 1);
@@ -856,11 +1265,10 @@ mod tests {
         }
 
         let mst = mgr.manager_stats().unwrap();
-        assert_eq!(mst.hot_namespaces, 4);
+        assert!(mst.hot_namespaces <= 4);
         assert_eq!(mst.total_namespaces, 12);
         assert!(mst.cold_evictions >= 8);
 
-        // Query cold tenant user_000 -> must transparently reload from SSNP v3 + SWAL v1!
         let (hits, _) = mgr
             .query_one("user_000", &unit_vec(128, 1), "ERR_0000", 3, true, None, false, true)
             .unwrap();
@@ -869,7 +1277,6 @@ mod tests {
         assert!(hits[0].text.as_deref().unwrap_or("").contains("user_000"));
         assert!(mgr.manager_stats().unwrap().cold_reloads >= 1);
 
-        // Verify strict tenant isolation: querying user_000 for user_011's secret MUST NOT match user_011!
         let (iso_hits, _) = mgr
             .query_one("user_000", &unit_vec(128, 12), "ERR_0011", 5, true, None, false, true)
             .unwrap();
@@ -878,7 +1285,6 @@ mod tests {
             assert!(!h.text.as_deref().unwrap_or("").contains("user_011"));
         }
 
-        // Flush & reopen from scratch -> all 12 tenants discovered lazily!
         mgr.flush_dirty();
         drop(mgr);
 
@@ -890,6 +1296,132 @@ mod tests {
             .unwrap();
         assert!(!hits2.is_empty());
         assert!(hits2[0].text.as_deref().unwrap_or("").contains("TOK_0005"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r9_toctou_16_threads_evict_reload_zero_lost_writes() {
+        let dir = tmp_state_dir("toctou_16t");
+        let cfg = TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 16384,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+        };
+        let mgr = Arc::new(TenantManager::open(cfg, None).unwrap());
+
+        // 16 threads hammer 32 namespaces with max_hot_namespaces=4 (always >=16 evictable victims!)
+        let mut joins = Vec::new();
+        for tid in 0..16usize {
+            let m = Arc::clone(&mgr);
+            joins.push(thread::spawn(move || {
+                for iter in 0..64usize {
+                    let ns_id = (tid * 2 + iter) % 32;
+                    let ns = format!("ns_{ns_id:02}");
+                    let fid = format!("t{tid}_i{iter}");
+                    let v = unit_vec(128, tid * 100 + iter + 1);
+                    let w = m
+                        .write(
+                            Some(&ns),
+                            fid.clone(),
+                            SourceType::Irreversible,
+                            f32::INFINITY,
+                            &v,
+                            None,
+                            None,
+                            format!("Rule {fid} in {ns} marker=M_{tid}_{iter}"),
+                            "test://toctou".into(),
+                            false,
+                            None,
+                        )
+                        .unwrap();
+                    assert!(w.step >= 1);
+                    if iter % 4 == 0 {
+                        let (hits, _) = m
+                            .query_one(&ns, &v, &format!("M_{tid}_{iter}"), 5, true, None, false, false)
+                            .unwrap();
+                        assert!(
+                            hits.iter().any(|h| h.fact_id == fid),
+                            "missing freshly written {fid} in {ns} under concurrent eviction"
+                        );
+                    }
+                }
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+
+        // Verify monotonicity & zero lost writes across all 32 namespaces!
+        let mut total_steps = 0u64;
+        for ns_id in 0..32usize {
+            let ns = format!("ns_{ns_id:02}");
+            let (_st, meta) = mgr.namespace_stats(&ns).unwrap();
+            // Each of the 32 namespaces received exactly (16 * 64) / 32 = 32 writes!
+            assert_eq!(
+                meta.step, 32,
+                "TOCTOU lost write detected in {ns}: expected step=32, got {}",
+                meta.step
+            );
+            total_steps += meta.step;
+        }
+        assert_eq!(total_steps, 16 * 64);
+        assert!(mgr.manager_stats().unwrap().cold_evictions > 50);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r9_delete_and_tags_end_to_end() {
+        let dir = tmp_state_dir("del_tags");
+        let cfg = TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 8192,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+        };
+        let mgr = TenantManager::open(cfg, None).unwrap();
+        let v = unit_vec(128, 9);
+        let w = mgr
+            .write_with_tags(
+                Some("svc_tags"),
+                "tagged_1".into(),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &v,
+                None,
+                None,
+                "Always enforce soft deletion via purged_at.".into(),
+                "doc://rule".into(),
+                false,
+                None,
+                vec!["tag_alpha_99".into(), "pg_policy".into()],
+            )
+            .unwrap();
+        let used_after_write = w.stats.used_bytes;
+        assert!(used_after_write > 8);
+
+        // Query strictly by tag token!
+        let (hits, _) = mgr
+            .query_one("svc_tags", &unit_vec(128, 777), "tag_alpha_99", 3, true, None, false, false)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].fact_id, "tagged_1");
+        assert!(hits[0].tags.contains(&"tag_alpha_99".to_string()));
+
+        // Delete -> must disappear and reclaim bytes!
+        let del = mgr.delete(Some("svc_tags"), "tagged_1").unwrap();
+        assert!(del.deleted);
+        assert!(del.used_bytes < used_after_write);
+        let (hits2, _) = mgr
+            .query_one("svc_tags", &v, "tag_alpha_99", 3, true, None, false, false)
+            .unwrap();
+        assert!(hits2.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -11,8 +11,10 @@ use crate::codec::{Codec, QueryRepr, encode_lock_key_int8, encode_ptr_key, lock_
 use crate::controller::TernaryController;
 use crate::graph::MicroGraph;
 use crate::lexical::{LexicalIndex, SupersedeRelation, check_zero_llm_supersede};
+use crate::online::{OnlineConfig, OnlineStats, OnlineSteState, quantize_feat80};
 use crate::sbit::fnv1a_32;
 use crate::simd;
+use crate::wal::fnv1a_64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceType {
@@ -448,6 +450,7 @@ pub struct SenseCoreEngine {
     pub ptr_key_bytes: usize,
     cap_lock: f32,
     controller: Option<TernaryController>,
+    online: Option<Box<OnlineSteState>>,
 
     locks: LockPoolSoA,
     ptrs: PtrPoolSoA,
@@ -459,6 +462,7 @@ pub struct SenseCoreEngine {
     next_doc_id: u32,
     fid_to_doc: HashMap<String, u32>,
     doc_to_fid: HashMap<u32, String>,
+    tags_map: HashMap<String, Vec<String>>,
     scratch_lex: Vec<(u32, f32, f32)>,
     scratch_graph: Vec<(u32, f32)>,
 
@@ -504,6 +508,7 @@ impl SenseCoreEngine {
             next_doc_id: 1,
             fid_to_doc: HashMap::with_capacity(cap_ptr),
             doc_to_fid: HashMap::with_capacity(cap_ptr),
+            tags_map: HashMap::new(),
             scratch_lex: Vec::with_capacity(32),
             scratch_graph: Vec::with_capacity(16),
             config,
@@ -512,6 +517,7 @@ impl SenseCoreEngine {
             ptr_key_bytes,
             cap_lock,
             controller,
+            online: None,
             used_bytes: init_used,
             peak_bytes: init_used,
             ptr_used_bytes: 0,
@@ -534,6 +540,27 @@ impl SenseCoreEngine {
         self.controller.as_ref()
     }
 
+    /// Enable or disable online Ghost-Counterfactual 1.58-bit STE self-adaptation.
+    /// Zero memory overhead when disabled (`online = None`).
+    pub fn configure_online(&mut self, cfg: OnlineConfig) {
+        if !cfg.enabled {
+            self.online = None;
+            return;
+        }
+        if self.controller.is_none() {
+            self.controller = Some(TernaryController::new_byo_prior());
+        }
+        if let Some(ref ctrl) = self.controller {
+            self.online = Some(Box::new(OnlineSteState::new(cfg, ctrl)));
+        }
+    }
+
+    pub fn online_stats(&self) -> OnlineStats {
+        self.online
+            .as_ref()
+            .map_or_else(OnlineStats::default, |o| o.stats())
+    }
+
     pub fn reset(&mut self) {
         self.locks.clear();
         self.ptrs.clear();
@@ -543,6 +570,7 @@ impl SenseCoreEngine {
         self.next_doc_id = 1;
         self.fid_to_doc.clear();
         self.doc_to_fid.clear();
+        self.tags_map.clear();
         self.scratch_lex.clear();
         self.scratch_graph.clear();
         let init_used = base_overhead(self.config.budget_bytes);
@@ -555,11 +583,63 @@ impl SenseCoreEngine {
         self.total_writes = 0;
         self.total_evicts = 0;
         self.total_queries = 0;
+        if let (Some(online), Some(ctrl)) = (self.online.as_mut(), self.controller.as_mut()) {
+            online.reset_episode(ctrl);
+        }
     }
 
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    #[inline]
+    pub fn cur_step(&self) -> u64 {
+        self.cur_step
+    }
+
+    /// Serialize the current active 1.58-bit ternary controller to `.sbit` bytes.
+    pub fn controller_sbit_bytes(&self) -> Option<Vec<u8>> {
+        self.controller.as_ref().map(|c| c.to_sbit_bytes())
+    }
+
+    /// Delete a fact by `fact_id` from L1/L2 pools, BM25 lexical index, MicroGraph, and tag table.
+    /// Returns `true` if the fact existed and was removed.
+    pub fn delete(&mut self, fact_id: &str) -> bool {
+        let Some(&sr) = self.index.get(fact_id) else {
+            return false;
+        };
+        self.delete_slot(sr);
+        true
+    }
+
+    /// Associate tags with an existing resident fact and index them into BM25 + MicroGraph.
+    pub fn set_fact_tags(&mut self, fact_id: &str, tags: Vec<String>, base_text: &str) {
+        if !self.index.contains_key(fact_id) {
+            return;
+        }
+        let clean: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .take(16)
+            .collect();
+        if clean.is_empty() {
+            self.tags_map.remove(fact_id);
+            return;
+        }
+        let mut combined = String::with_capacity(base_text.len() + clean.len() * 16 + 8);
+        combined.push_str(base_text);
+        for t in &clean {
+            combined.push(' ');
+            combined.push_str(t);
+        }
+        self.lexical_upsert(fact_id, &combined);
+        self.tags_map.insert(fact_id.to_string(), clean);
+    }
+
+    pub fn fact_tags(&self, fact_id: &str) -> Vec<String> {
+        self.tags_map.get(fact_id).cloned().unwrap_or_default()
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -654,7 +734,7 @@ impl SenseCoreEngine {
 
     /// Elastic PTR Overflow cap: smoothly expands PTR budget share above `ptr_budget_cap_low_p`
     /// when `fill_ratio >= elastic_fill_start` and a high-value recoverable fact (`p_reuse >= elastic_min_p`)
-    /// would otherwise be evicted under useful-fact overload (e.g. overload-85 85 facts in 8 KB).
+    /// would otherwise be evicted under useful-fact overload (e.g. overload-85: 85 facts in 8 KB).
     #[inline]
     fn ptr_cap_bytes_for(&self, p_reuse: f32) -> usize {
         let g = &self.config.gate;
@@ -713,6 +793,7 @@ impl SenseCoreEngine {
     }
 
     fn lexical_remove(&mut self, fact_id: &str) {
+        self.tags_map.remove(fact_id);
         if let Some(doc_id) = self.fid_to_doc.remove(fact_id) {
             self.doc_to_fid.remove(&doc_id);
             self.lexical.remove(doc_id);
@@ -974,13 +1055,14 @@ impl SenseCoreEngine {
                 let l_new = self.aging_l;
                 self.downgrade_lock_to_ptr(victim.idx, l_new);
             } else {
+                self.record_eviction_for_online(victim);
                 self.delete_slot(victim);
             }
         }
         self.used_bytes + need <= self.config.budget_bytes
     }
 
-    /// Write a fact using precomputed causal `ctrl_features` (without live ctx4 - appended internally!).
+    /// Write a fact using precomputed causal `ctrl_features` (without live ctx4, appended internally).
     /// Returns `(WriteDecision, p_reuse_score)`.
     #[allow(clippy::too_many_arguments)]
     pub fn write(
@@ -1005,21 +1087,44 @@ impl SenseCoreEngine {
             lam
         };
         let ctx4 = self.compute_mem_context(key_vec);
-        let p_reuse = if let Some(ref ctrl) = self.controller {
-            let mut feat = [0.0f32; 256];
-            let max_base = ctrl.in_dim.saturating_sub(4).min(252);
-            let n_copy = ctrl_features_base.len().min(max_base);
-            feat[..n_copy].copy_from_slice(&ctrl_features_base[..n_copy]);
-            if ctrl.in_dim >= 4 {
-                feat[ctrl.in_dim - 4..ctrl.in_dim].copy_from_slice(&ctx4);
-            }
+        let mut feat = [0.0f32; 256];
+        let feat_dim = self.controller.as_ref().map_or(80, |c| c.in_dim).min(256);
+        let max_base = feat_dim.saturating_sub(4).min(252);
+        let n_copy = ctrl_features_base.len().min(max_base);
+        feat[..n_copy].copy_from_slice(&ctrl_features_base[..n_copy]);
+        if feat_dim >= 4 {
+            feat[feat_dim - 4..feat_dim].copy_from_slice(&ctx4);
+        }
+
+        let fid_hash = fnv1a_64(fact_id.as_bytes());
+        let mut ghost_boosted = false;
+        if let (Some(online), Some(ctrl)) = (self.online.as_mut(), self.controller.as_mut()) {
+            ghost_boosted = online.on_write_check_ghost(
+                ctrl,
+                fid_hash,
+                key_vec,
+                self.config.codec,
+                self.ptr_key_bytes,
+                &feat[..feat_dim],
+                lam,
+                step,
+            );
+        }
+
+        let mut p_reuse = if let Some(ref ctrl) = self.controller {
             ctrl.predict(&feat[..ctrl.in_dim])
         } else {
             0.75
         };
+        if ghost_boosted {
+            p_reuse = p_reuse.max(0.85);
+        }
 
         // If already resident, remove old slot before re-admitting cleanly
         if let Some(&existing) = self.index.get(&fact_id) {
+            if let Some(online) = self.online.as_mut() {
+                online.remove_resident_feat(fid_hash);
+            }
             self.delete_slot(existing);
         }
 
@@ -1030,6 +1135,22 @@ impl SenseCoreEngine {
         let thresh = if is_irrev { t_irrev } else { t_rec };
 
         if p_reuse < thresh {
+            if let Some(online) = self.online.as_mut() {
+                let mut k_u8 = [0u8; 128];
+                encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
+                let (fq, fs) = quantize_feat80(&feat[..feat_dim]);
+                online.push_ghost(
+                    self.controller.as_mut(),
+                    fid_hash,
+                    &k_u8[..self.ptr_key_bytes],
+                    fq,
+                    fs,
+                    lam,
+                    source_type,
+                    false,
+                    step,
+                );
+            }
             self.total_evicts += 1;
             return (WriteDecision::Evict, p_reuse);
         }
@@ -1062,6 +1183,9 @@ impl SenseCoreEngine {
                     );
                     self.lexical_upsert(&fact_id, &payload);
                     self.index.insert(fact_id, SlotRef { mode: SlotMode::Lock, idx });
+                    if let Some(online) = self.online.as_mut() {
+                        online.record_resident_feat(fid_hash, &feat[..feat_dim]);
+                    }
                     self.used_bytes += self.lock_bytes;
                     self.peak_bytes = self.peak_bytes.max(self.used_bytes);
                     debug_assert!(self.used_bytes <= self.config.budget_bytes);
@@ -1084,6 +1208,9 @@ impl SenseCoreEngine {
                     );
                     self.lexical_upsert(&fact_id, &payload);
                     self.index.insert(fact_id, SlotRef { mode: SlotMode::Ptr, idx });
+                    if let Some(online) = self.online.as_mut() {
+                        online.record_resident_feat(fid_hash, &feat[..feat_dim]);
+                    }
                     self.used_bytes += self.ptr_bytes;
                     self.ptr_used_bytes += self.ptr_bytes;
                     self.peak_bytes = self.peak_bytes.max(self.used_bytes);
@@ -1116,6 +1243,9 @@ impl SenseCoreEngine {
                 );
                 self.lexical_upsert(&fact_id, &payload);
                 self.index.insert(fact_id, SlotRef { mode: SlotMode::Ptr, idx });
+                if let Some(online) = self.online.as_mut() {
+                    online.record_resident_feat(fid_hash, &feat[..feat_dim]);
+                }
                 self.used_bytes += self.ptr_bytes;
                 self.ptr_used_bytes += self.ptr_bytes;
                 self.peak_bytes = self.peak_bytes.max(self.used_bytes);
@@ -1124,6 +1254,22 @@ impl SenseCoreEngine {
             }
         }
 
+        if let Some(online) = self.online.as_mut() {
+            let mut k_u8 = [0u8; 128];
+            encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
+            let (fq, fs) = quantize_feat80(&feat[..feat_dim]);
+            online.push_ghost(
+                self.controller.as_mut(),
+                fid_hash,
+                &k_u8[..self.ptr_key_bytes],
+                fq,
+                fs,
+                lam,
+                source_type,
+                false,
+                step,
+            );
+        }
         self.total_evicts += 1;
         (WriteDecision::Evict, p_reuse)
     }
@@ -1199,6 +1345,7 @@ impl SenseCoreEngine {
         }
         let cand_k = (k * 4).clamp(12, 32);
         self.rank_l1_l2_indices(query_vec, cand_k);
+        self.on_query_online_hook(query_vec, step);
         self.lexical.search_bm25(query_text, cand_k, &mut self.scratch_lex);
 
         let rrf_k = rrf_k.max(1.0);
@@ -1588,12 +1735,120 @@ impl SenseCoreEngine {
         self.graph.edge_count()
     }
 
+    /// Record an evicted resident slot into the Ghost Buffer and emit a Dead-Weight LOCK STE signal if unused.
+    fn record_eviction_for_online(&mut self, victim: SlotRef) {
+        if self.online.is_none() {
+            return;
+        }
+        let d_k = self.config.d_k;
+        let kb = self.ptr_key_bytes;
+        let cur_step = self.cur_step;
+        let (fid_hash, key_u8, src, lam, freq, is_lock) = match victim.mode {
+            SlotMode::Lock => {
+                let fid_hash = fnv1a_64(self.locks.fact_ids[victim.idx].as_bytes());
+                let mut k_f32 = [0.0f32; 512];
+                let sl = &self.locks.keys_i8[victim.idx * d_k..(victim.idx + 1) * d_k];
+                for i in 0..d_k {
+                    k_f32[i] = f32::from(sl[i]);
+                }
+                let mut ku = [0u8; 128];
+                encode_ptr_key(&k_f32[..d_k], self.config.codec, &mut ku[..kb]);
+                (
+                    fid_hash,
+                    ku,
+                    self.locks.srcs[victim.idx],
+                    self.locks.lams[victim.idx],
+                    self.locks.freqs[victim.idx],
+                    true,
+                )
+            }
+            SlotMode::Ptr => {
+                let fid_hash = fnv1a_64(self.ptrs.fact_ids[victim.idx].as_bytes());
+                let mut ku = [0u8; 128];
+                ku[..kb].copy_from_slice(&self.ptrs.keys_u8[victim.idx * kb..(victim.idx + 1) * kb]);
+                (
+                    fid_hash,
+                    ku,
+                    self.ptrs.srcs[victim.idx],
+                    self.ptrs.lams[victim.idx],
+                    self.ptrs.freqs[victim.idx],
+                    false,
+                )
+            }
+        };
+
+        if let (Some(online), Some(ctrl)) = (self.online.as_mut(), self.controller.as_mut())
+            && let Some((fq, fs)) = online.remove_resident_feat(fid_hash)
+        {
+            let was_dead_lock = is_lock && freq <= 1;
+            online.push_ghost(
+                Some(ctrl),
+                fid_hash,
+                &key_u8[..kb],
+                fq,
+                fs,
+                lam,
+                src,
+                was_dead_lock,
+                cur_step,
+            );
+        }
+    }
+
+    /// Strictly causal query-time hook for Ghost Buffer miss detection & costly PTR refetch feedback.
+    /// Runs BEFORE any gold evaluation so test labels can NEVER leak into weight updates!
+    fn on_query_online_hook(&mut self, query_vec: &[f32], step: u64) {
+        if self.online.is_none() {
+            return;
+        }
+        let l1_best = self.scratch_l1.first().map_or(-1.0f32, |&(_, sc)| sc);
+        let l2_best = self.scratch_l2.first().map_or(-1.0f32, |&(_, sc)| sc);
+        // Scale INT8 L1 cosine by 0.85 to match 1.58-bit ternary cosine scale fairly!
+        let best_res_sim = l2_best.max(if l1_best > 0.0 { l1_best * 0.85 } else { -1.0 });
+
+        let lock_conf_thresh = (self.config.lock_thresh + 0.08).min(0.65);
+        let top_lock_hit = self.scratch_l1.first().and_then(|&(idx, sc)| {
+            if sc >= lock_conf_thresh {
+                Some(fnv1a_64(self.locks.fact_ids[idx].as_bytes()))
+            } else {
+                None
+            }
+        });
+
+        let costly_ptr = self.scratch_l2.first().and_then(|&(idx, sc)| {
+            let lam = self.ptrs.lams[idx];
+            if lam.is_finite()
+                && lam <= self.config.max_refetch_budget
+                && sc >= self.config.sim_thresh + 0.12 * lam
+            {
+                let fid_hash = fnv1a_64(self.ptrs.fact_ids[idx].as_bytes());
+                Some((fid_hash, lam, self.ptrs.freqs[idx].saturating_add(1)))
+            } else {
+                None
+            }
+        });
+
+        if let (Some(online), Some(ctrl)) = (self.online.as_mut(), self.controller.as_mut()) {
+            online.on_query_causal(
+                ctrl,
+                query_vec,
+                self.config.codec,
+                self.ptr_key_bytes,
+                best_res_sim,
+                top_lock_hit,
+                costly_ptr,
+                step,
+            );
+        }
+    }
+
     /// Query memory (L1 LOCK first -> L2 Cost-Aware BitPointer gated by `max_refetch_budget`).
     /// Zero-allocation scratch snapshot via stack arrays for up to 32 candidates per tier.
     pub fn query(&mut self, query_vec: &[f32], step: u64, top_k: Option<usize>) -> Vec<QueryHit> {
         self.total_queries += 1;
         let k = top_k.unwrap_or(self.config.top_k).min(32);
         self.rank_l1_l2_indices(query_vec, k);
+        self.on_query_online_hook(query_vec, step);
 
         let n1 = self.scratch_l1.len().min(32);
         let n2 = self.scratch_l2.len().min(32);
@@ -1654,7 +1909,7 @@ impl SenseCoreEngine {
     }
 
     /// Return up to `limit` highest-priority resident LOCK invariants (irreversible first,
-    /// then controller score * access frequency, then recency). Zero encoding overhead - ideal for SessionStart hooks!
+    /// then controller score * access frequency, then recency). Zero encoding overhead, ideal for SessionStart hooks.
     pub fn top_locks(&self, limit: usize) -> Vec<QueryHit> {
         if limit == 0 || self.locks.len() == 0 {
             return Vec::new();
@@ -1775,6 +2030,8 @@ impl SenseCoreEngine {
         self.total_queries += 1;
         let k = self.config.top_k;
         self.rank_l1_l2_indices(query_vec, k);
+        // Strictly causal online hook BEFORE inspecting `gold_fact_ids` -> 100% zero leakage!
+        self.on_query_online_hook(query_vec, step);
 
         // Tier L1: Local LOCK (0.0 cost)
         for pos in 0..self.scratch_l1.len() {
@@ -1814,11 +2071,16 @@ impl SenseCoreEngine {
         (1.0, spent as f32, irf, n_false)
     }
 
-    /// Serialize full dynamic engine snapshot to portable binary bytes (SSNP v3: bi-temporal + FNV-1a checksum!).
+    /// Serialize full dynamic engine snapshot to portable binary bytes (SSNP v3, or v4 if online-adapted).
     pub fn save_snapshot_bytes(&self) -> Vec<u8> {
+        let save_v4 = self
+            .online
+            .as_ref()
+            .is_some_and(|o| o.total_updates > 0)
+            && self.controller.is_some();
         let mut buf = Vec::with_capacity(self.used_bytes + 4096);
         buf.extend_from_slice(b"SSNP");
-        buf.push(3u8); // version 3: bi-temporal validity (valid_from, valid_to, superseded_by) + FNV-1a checksum
+        buf.push(if save_v4 { 4u8 } else { 3u8 });
         buf.extend_from_slice(&(self.config.budget_bytes as u32).to_le_bytes());
         buf.extend_from_slice(&(self.config.d_k as u16).to_le_bytes());
         buf.push(match self.config.codec {
@@ -1877,12 +2139,17 @@ impl SenseCoreEngine {
             buf.extend_from_slice(&self.ptrs.valid_to[i].to_le_bytes());
             write_str(&mut buf, &self.ptrs.superseded_by[i]);
         }
+        if save_v4 && let Some(ref ctrl) = self.controller {
+            let sbit = ctrl.to_sbit_bytes();
+            buf.extend_from_slice(&(sbit.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&sbit);
+        }
         let csum = fnv1a_32(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
         buf
     }
 
-    /// Atomically validate and restore dynamic engine state from snapshot bytes (v1, v2, or v3).
+    /// Atomically validate and restore dynamic engine state from snapshot bytes (v1, v2, v3, or v4).
     /// On ANY corruption/truncation/mismatch error, the existing engine state is guaranteed untouched!
     pub fn load_snapshot_bytes(&mut self, data: &[u8]) -> Result<(), String> {
         const MAX_SNAP_STR_BYTES: usize = 16 * 1024 * 1024;
@@ -1892,7 +2159,7 @@ impl SenseCoreEngine {
         let version = data[4];
         let payload = match version {
             1 => data,
-            2 | 3 => {
+            2..=4 => {
                 if data.len() < 52 {
                     return Err("truncated checksummed snapshot".into());
                 }
@@ -2068,11 +2335,28 @@ impl SenseCoreEngine {
             }
         }
 
+        let mut restored_ctrl: Option<TernaryController> = None;
+        if version == 4 {
+            let sbit_len = read_u32(payload, &mut p)? as usize;
+            if sbit_len > 65_536 || p + sbit_len > payload.len() {
+                return Err("truncated or oversized v4 controller block".into());
+            }
+            let c = TernaryController::from_sbit_bytes(&payload[p..p + sbit_len])?;
+            p += sbit_len;
+            restored_ctrl = Some(c);
+        }
+
         if p != payload.len() {
             return Err(format!("trailing bytes in snapshot ({p} != {})", payload.len()));
         }
 
         // Atomic commit after 100% validation succeeds!
+        if let Some(c) = restored_ctrl {
+            if let Some(online) = self.online.as_mut() {
+                online.reanchor_from(&c);
+            }
+            self.controller = Some(c);
+        }
         self.locks = tmp_locks;
         self.ptrs = tmp_ptrs;
         self.index = tmp_index;
@@ -2082,6 +2366,7 @@ impl SenseCoreEngine {
         self.doc_to_fid.clear();
         self.next_doc_id = 1;
         // Rebuild lexical index strictly from ACTIVE restored LOCK payloads
+        self.tags_map.clear();
         let restored_locks: Vec<(String, String)> = (0..self.locks.len())
             .filter(|&i| self.locks.valid_to[i] == 0)
             .map(|i| (self.locks.fact_ids[i].clone(), self.locks.payloads[i].clone()))
