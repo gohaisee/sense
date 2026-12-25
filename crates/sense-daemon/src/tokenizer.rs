@@ -36,8 +36,9 @@ impl PrecompiledNormalizer {
             return Err("invalid precompiled_charsmap trie_blob_size".into());
         }
         let mut trie = Vec::with_capacity(trie_bytes / 4);
-        for chunk in blob[4..4 + trie_bytes].chunks_exact(4) {
-            trie.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let (chunks, _) = blob[4..4 + trie_bytes].as_chunks::<4>();
+        for &chunk in chunks {
+            trie.push(u32::from_le_bytes(chunk));
         }
         let normalized = blob[4 + trie_bytes..].to_vec();
         Ok(Self {
