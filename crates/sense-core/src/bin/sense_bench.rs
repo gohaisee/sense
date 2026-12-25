@@ -1,4 +1,4 @@
-//! Native SIMD vs scalar and engine latency benchmark (JSON output).
+//! Native Rust SIMD vs Scalar & Engine Latency Benchmark on Apple M4 Pro (JSON output).
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -39,7 +39,7 @@ fn main() {
     let codec = Codec::Ternary158Bit;
     let kb = codec.ptr_key_bytes(d_k); // 32 bytes for d_k=128 ternary
 
-    println!("=== sense-core benchmark (backend={backend}, d_k={d_k}, codec=ternary_158bit) ===");
+    println!("=== Rust Native Engine Benchmark (backend={backend}, d_k={d_k}, codec=ternary_158bit) ===");
 
     // 1. Bit-scan stress benchmark: 1,000 / 10,000 / 100,000 ternary pointers (NEON vs Scalar)
     println!("\n[1] Ternary BitPointer Scan (SIMD vs Scalar):");
@@ -106,10 +106,16 @@ fn main() {
     let ws: Vec<i8> = (0..80).map(|i| ((i % 3) as i8) - 1).collect();
     let w1: Vec<i8> = (0..24 * 80).map(|i| (((i * 7 + 1) % 3) as i8) - 1).collect();
     let w2: Vec<i8> = (0..24).map(|i| (((i * 3 + 2) % 3) as i8) - 1).collect();
-    let ctrl = TernaryController::new(
+    let ctrl = match TernaryController::new(
         80, 24, ws, 0.25, 0.2, w1, 0.2, vec![0.05; 24], w2, 0.3, 0.1,
         vec![1.0; 24], vec![0.0; 24], vec![0.0; 80], vec![1.0; 80],
-    ).unwrap();
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed to build benchmark controller: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let n_stream = 600usize;
     let keys: Vec<Vec<f32>> = (0..n_stream).map(|_| rng.unit_vec(d_k)).collect();

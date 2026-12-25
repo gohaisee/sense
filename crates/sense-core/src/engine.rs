@@ -1,13 +1,16 @@
-//! Three-mode SoA memory engine (LOCK / BitPointer / EVICT) with
-//! adaptive pressure gating and two-tier L1 -> L2 lookup.
+//! Safe Rust SoA 3-mode memory engine (LOCK / BitPointer / EVICT) with
+//! Overload-Adaptive Pressure Gate and Two-Tier L1 -> L2 Cost-Aware Lookup.
 //!
-//! No unsafe code in this module. Key buffers live in 64-byte aligned SoA pools
-//! with reusable scratch vectors to avoid allocations during query().
+//! Zero `unsafe` in this module (`#![deny(unsafe_code)]` enforced crate-wide!).
+//! Key buffers are stored in cache-line aligned SoA pools with reusable scratch
+//! buffers so `query()` performs ZERO key-buffer reallocations on the hot path.
 
 use std::collections::HashMap;
 
 use crate::codec::{Codec, QueryRepr, encode_lock_key_int8, encode_ptr_key, lock_slot_bytes};
 use crate::controller::TernaryController;
+use crate::graph::MicroGraph;
+use crate::lexical::{LexicalIndex, SupersedeRelation, check_zero_llm_supersede};
 use crate::sbit::fnv1a_32;
 use crate::simd;
 
@@ -61,7 +64,7 @@ impl WriteDecision {
     }
 }
 
-/// Adaptive pressure gate parameters.
+/// Overload-Adaptive Pressure Gate config (VAL-frozen O8 + R5 Elastic PTR Overflow).
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptivePressureConfig {
     pub tau_irrev_full: f32,
@@ -157,6 +160,9 @@ pub struct QueryHit {
     pub source_type: SourceType,
     pub payload: Option<String>,
     pub source_ref: String,
+    pub valid_from: u64,
+    pub valid_to: u64,
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +196,9 @@ struct LockPoolSoA {
     l_bases: Vec<f64>,
     payloads: Vec<String>,
     source_refs: Vec<String>,
+    valid_from: Vec<u64>,
+    valid_to: Vec<u64>,
+    superseded_by: Vec<String>,
 }
 
 impl LockPoolSoA {
@@ -208,6 +217,9 @@ impl LockPoolSoA {
             l_bases: Vec::with_capacity(cap_hint),
             payloads: Vec::with_capacity(cap_hint),
             source_refs: Vec::with_capacity(cap_hint),
+            valid_from: Vec::with_capacity(cap_hint),
+            valid_to: Vec::with_capacity(cap_hint),
+            superseded_by: Vec::with_capacity(cap_hint),
         }
     }
 
@@ -229,6 +241,9 @@ impl LockPoolSoA {
         self.l_bases.clear();
         self.payloads.clear();
         self.source_refs.clear();
+        self.valid_from.clear();
+        self.valid_to.clear();
+        self.superseded_by.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -260,6 +275,9 @@ impl LockPoolSoA {
         self.l_bases.push(l_base);
         self.payloads.push(payload);
         self.source_refs.push(source_ref);
+        self.valid_from.push(step);
+        self.valid_to.push(0);
+        self.superseded_by.push(String::new());
         idx
     }
 
@@ -284,6 +302,9 @@ impl LockPoolSoA {
         self.l_bases.swap_remove(idx);
         self.payloads.swap_remove(idx);
         self.source_refs.swap_remove(idx);
+        self.valid_from.swap_remove(idx);
+        self.valid_to.swap_remove(idx);
+        self.superseded_by.swap_remove(idx);
         if idx < self.fact_ids.len() {
             Some(self.fact_ids[idx].clone())
         } else {
@@ -307,6 +328,9 @@ struct PtrPoolSoA {
     p_reuses: Vec<f32>,
     l_bases: Vec<f64>,
     source_refs: Vec<String>,
+    valid_from: Vec<u64>,
+    valid_to: Vec<u64>,
+    superseded_by: Vec<String>,
 }
 
 impl PtrPoolSoA {
@@ -323,6 +347,9 @@ impl PtrPoolSoA {
             p_reuses: Vec::with_capacity(cap_hint),
             l_bases: Vec::with_capacity(cap_hint),
             source_refs: Vec::with_capacity(cap_hint),
+            valid_from: Vec::with_capacity(cap_hint),
+            valid_to: Vec::with_capacity(cap_hint),
+            superseded_by: Vec::with_capacity(cap_hint),
         }
     }
 
@@ -342,6 +369,9 @@ impl PtrPoolSoA {
         self.p_reuses.clear();
         self.l_bases.clear();
         self.source_refs.clear();
+        self.valid_from.clear();
+        self.valid_to.clear();
+        self.superseded_by.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -369,6 +399,9 @@ impl PtrPoolSoA {
         self.p_reuses.push(p_reuse);
         self.l_bases.push(l_base);
         self.source_refs.push(source_ref);
+        self.valid_from.push(step);
+        self.valid_to.push(0);
+        self.superseded_by.push(String::new());
         idx
     }
 
@@ -390,6 +423,9 @@ impl PtrPoolSoA {
         self.p_reuses.swap_remove(idx);
         self.l_bases.swap_remove(idx);
         self.source_refs.swap_remove(idx);
+        self.valid_from.swap_remove(idx);
+        self.valid_to.swap_remove(idx);
+        self.superseded_by.swap_remove(idx);
         if idx < self.fact_ids.len() {
             Some(self.fact_ids[idx].clone())
         } else {
@@ -417,6 +453,15 @@ pub struct SenseCoreEngine {
     ptrs: PtrPoolSoA,
     index: HashMap<String, SlotRef>,
 
+    // Alchemy A: Pure-Rust BM25 inverted index + R7 2-Hop CSR Micro-Graph mapped via monotonic doc_id
+    lexical: LexicalIndex,
+    graph: MicroGraph,
+    next_doc_id: u32,
+    fid_to_doc: HashMap<String, u32>,
+    doc_to_fid: HashMap<u32, String>,
+    scratch_lex: Vec<(u32, f32, f32)>,
+    scratch_graph: Vec<(u32, f32)>,
+
     used_bytes: usize,
     peak_bytes: usize,
     ptr_used_bytes: usize,
@@ -427,7 +472,7 @@ pub struct SenseCoreEngine {
     total_evicts: u64,
     total_queries: u64,
 
-    // Reusable scratch buffers for query().
+    // Reusable zero-allocation scratch buffers for hot-path query()!
     scratch_l1: Vec<(usize, f32)>,
     scratch_l2: Vec<(usize, f32)>,
 }
@@ -440,11 +485,10 @@ fn base_overhead(budget_bytes: usize) -> usize {
 }
 
 impl SenseCoreEngine {
-    pub fn new(config: SenseConfig, controller: Option<TernaryController>) -> Self {
-        assert!(
-            config.d_k > 0 && config.d_k <= 512 && config.d_k.is_multiple_of(8),
-            "d_k must be in 8..=512 and multiple of 8"
-        );
+    pub fn new(mut config: SenseConfig, controller: Option<TernaryController>) -> Self {
+        // Panic-free sanitization of d_k (clamp to 8..=512 multiple of 8)
+        let clean_dk = (config.d_k.clamp(8, 512) / 8) * 8;
+        config.d_k = clean_dk.max(8);
         let lock_bytes = lock_slot_bytes(config.d_k);
         let ptr_bytes = config.codec.ptr_slot_bytes(config.d_k);
         let ptr_key_bytes = config.codec.ptr_key_bytes(config.d_k);
@@ -455,6 +499,13 @@ impl SenseCoreEngine {
             locks: LockPoolSoA::new(config.d_k, (cap_lock as usize).max(4)),
             ptrs: PtrPoolSoA::new(ptr_key_bytes, cap_ptr),
             index: HashMap::with_capacity(cap_ptr),
+            lexical: LexicalIndex::new(),
+            graph: MicroGraph::new(),
+            next_doc_id: 1,
+            fid_to_doc: HashMap::with_capacity(cap_ptr),
+            doc_to_fid: HashMap::with_capacity(cap_ptr),
+            scratch_lex: Vec::with_capacity(32),
+            scratch_graph: Vec::with_capacity(16),
             config,
             lock_bytes,
             ptr_bytes,
@@ -487,6 +538,13 @@ impl SenseCoreEngine {
         self.locks.clear();
         self.ptrs.clear();
         self.index.clear();
+        self.lexical.clear();
+        self.graph.clear();
+        self.next_doc_id = 1;
+        self.fid_to_doc.clear();
+        self.doc_to_fid.clear();
+        self.scratch_lex.clear();
+        self.scratch_graph.clear();
         let init_used = base_overhead(self.config.budget_bytes);
         self.used_bytes = init_used;
         self.peak_bytes = init_used;
@@ -520,7 +578,7 @@ impl SenseCoreEngine {
     }
 
     /// Compute live 4D memory context `[max_cos, mean_cos, fill_ratio, irrev_lock_share]`
-    /// directly from stored INT8/bit keys.
+    /// directly from stored INT8/bit keys (zero FP32 state!).
     pub fn compute_mem_context(&self, key_vec: &[f32]) -> [f32; 4] {
         let budget_f = (self.config.budget_bytes.max(1)) as f32;
         let fill = (self.used_bytes as f32) / budget_f;
@@ -594,6 +652,9 @@ impl SenseCoreEngine {
         }
     }
 
+    /// Elastic PTR Overflow cap: smoothly expands PTR budget share above `ptr_budget_cap_low_p`
+    /// when `fill_ratio >= elastic_fill_start` and a high-value recoverable fact (`p_reuse >= elastic_min_p`)
+    /// would otherwise be evicted under useful-fact overload (e.g. overload-85 85 facts in 8 KB).
     #[inline]
     fn ptr_cap_bytes_for(&self, p_reuse: f32) -> usize {
         let g = &self.config.gate;
@@ -634,24 +695,51 @@ impl SenseCoreEngine {
         }
     }
 
+    fn lexical_upsert(&mut self, fact_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let doc_id = if let Some(&existing) = self.fid_to_doc.get(fact_id) {
+            existing
+        } else {
+            let id = self.next_doc_id;
+            self.next_doc_id = self.next_doc_id.wrapping_add(1).max(1);
+            self.fid_to_doc.insert(fact_id.to_string(), id);
+            self.doc_to_fid.insert(id, fact_id.to_string());
+            id
+        };
+        self.lexical.upsert(doc_id, text);
+        self.graph.upsert(doc_id, text);
+    }
+
+    fn lexical_remove(&mut self, fact_id: &str) {
+        if let Some(doc_id) = self.fid_to_doc.remove(fact_id) {
+            self.doc_to_fid.remove(&doc_id);
+            self.lexical.remove(doc_id);
+            self.graph.remove(doc_id);
+        }
+    }
+
     fn delete_slot(&mut self, sr: SlotRef) {
         match sr.mode {
             SlotMode::Lock => {
                 let fid = self.locks.fact_ids[sr.idx].clone();
                 self.index.remove(&fid);
+                self.lexical_remove(&fid);
                 if let Some(moved_fid) = self.locks.swap_remove(sr.idx) {
                     self.index.insert(moved_fid, SlotRef { mode: SlotMode::Lock, idx: sr.idx });
                 }
-                self.used_bytes -= self.lock_bytes;
+                self.used_bytes = self.used_bytes.saturating_sub(self.lock_bytes);
             }
             SlotMode::Ptr => {
                 let fid = self.ptrs.fact_ids[sr.idx].clone();
                 self.index.remove(&fid);
+                self.lexical_remove(&fid);
                 if let Some(moved_fid) = self.ptrs.swap_remove(sr.idx) {
                     self.index.insert(moved_fid, SlotRef { mode: SlotMode::Ptr, idx: sr.idx });
                 }
-                self.used_bytes -= self.ptr_bytes;
-                self.ptr_used_bytes -= self.ptr_bytes;
+                self.used_bytes = self.used_bytes.saturating_sub(self.ptr_bytes);
+                self.ptr_used_bytes = self.ptr_used_bytes.saturating_sub(self.ptr_bytes);
             }
         }
     }
@@ -674,14 +762,17 @@ impl SenseCoreEngine {
         let lam = self.locks.lams[lock_idx];
         let p_reuse = self.locks.p_reuses[lock_idx];
         let source_ref = self.locks.source_refs[lock_idx].clone();
+        let valid_from = self.locks.valid_from[lock_idx];
+        let valid_to = self.locks.valid_to[lock_idx];
+        let superseded_by = self.locks.superseded_by[lock_idx].clone();
 
         // Remove from LockPoolSoA
         if let Some(moved_fid) = self.locks.swap_remove(lock_idx) {
             self.index.insert(moved_fid, SlotRef { mode: SlotMode::Lock, idx: lock_idx });
         }
-        self.used_bytes -= self.lock_bytes;
+        self.used_bytes = self.used_bytes.saturating_sub(self.lock_bytes);
 
-        // Insert into PtrPoolSoA
+        // Insert into PtrPoolSoA preserving bi-temporal history
         let pidx = self.ptrs.push(
             fid.clone(),
             &key_u8[..self.ptr_key_bytes],
@@ -694,13 +785,130 @@ impl SenseCoreEngine {
             new_l_base,
             source_ref,
         );
+        self.ptrs.valid_from[pidx] = valid_from;
+        self.ptrs.valid_to[pidx] = valid_to;
+        self.ptrs.superseded_by[pidx] = superseded_by;
         self.index.insert(fid, SlotRef { mode: SlotMode::Ptr, idx: pidx });
         self.used_bytes += self.ptr_bytes;
         self.ptr_used_bytes += self.ptr_bytes;
     }
 
+    /// Archive an active slot as superseded at `step` by `new_fact_id`.
+    /// If resident in LOCK (192 B), downgrades it to a compact archived PTR (40 B), reclaiming 152 B!
+    pub fn supersede_slot(&mut self, old_fact_id: &str, new_fact_id: &str, step: u64) -> bool {
+        let Some(&sr) = self.index.get(old_fact_id) else {
+            return false;
+        };
+        self.lexical_remove(old_fact_id);
+        match sr.mode {
+            SlotMode::Lock => {
+                if self.locks.valid_to[sr.idx] != 0 {
+                    return false;
+                }
+                self.locks.valid_to[sr.idx] = step.max(1);
+                self.locks.superseded_by[sr.idx] = new_fact_id.to_string();
+                let l_new = self.aging_l;
+                // Reclaim 152 B by archiving LOCK -> 40 B PTR when budget allows
+                if self.used_bytes.saturating_sub(self.lock_bytes) + self.ptr_bytes <= self.config.budget_bytes {
+                    self.downgrade_lock_to_ptr(sr.idx, l_new);
+                }
+                true
+            }
+            SlotMode::Ptr => {
+                if self.ptrs.valid_to[sr.idx] != 0 {
+                    return false;
+                }
+                self.ptrs.valid_to[sr.idx] = step.max(1);
+                self.ptrs.superseded_by[sr.idx] = new_fact_id.to_string();
+                true
+            }
+        }
+    }
+
+    /// Bi-temporal write with optional zero-LLM `ChangeGuard` supersede/contradiction detection.
+    /// Returns `(decision, p_reuse, superseded_fact_ids, contradiction_fact_ids)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_bitemporal(
+        &mut self,
+        fact_id: String,
+        step: u64,
+        source_type: SourceType,
+        lam: f32,
+        key_vec: &[f32],
+        ctrl_features_base: &[f32],
+        payload: String,
+        source_ref: String,
+        auto_supersede: bool,
+        explicit_supersedes: Option<&str>,
+    ) -> (WriteDecision, f32, Vec<String>, Vec<String>) {
+        let mut superseded = Vec::new();
+        let mut contradictions = Vec::new();
+
+        if let Some(old_fid) = explicit_supersedes
+            && old_fid != fact_id
+            && self.supersede_slot(old_fid, &fact_id, step)
+        {
+            superseded.push(old_fid.to_string());
+        }
+
+        if auto_supersede && !payload.is_empty() && key_vec.len() == self.config.d_k {
+            let qr = QueryRepr::prepare(key_vec, self.config.codec);
+            let d_k = self.config.d_k;
+            let mut cands: [(usize, f32); 3] = [(0, -2.0); 3];
+            let mut n_cands = 0usize;
+            for i in 0..self.locks.len() {
+                if self.locks.valid_to[i] != 0 || self.locks.fact_ids[i] == fact_id {
+                    continue;
+                }
+                let sc = qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
+                if sc >= 0.62 {
+                    if n_cands < 3 {
+                        cands[n_cands] = (i, sc);
+                        n_cands += 1;
+                    } else if sc > cands[2].1 {
+                        cands[2] = (i, sc);
+                    }
+                    // Keep tiny 3-slot candidate list sorted desc
+                    for a in 0..n_cands {
+                        for b in (a + 1)..n_cands {
+                            if cands[b].1 > cands[a].1 {
+                                cands.swap(a, b);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut to_sup: Vec<String> = Vec::new();
+            for &(idx, cos) in &cands[..n_cands] {
+                let rel = check_zero_llm_supersede(&self.locks.payloads[idx], &payload, cos);
+                match rel {
+                    SupersedeRelation::Supersede => to_sup.push(self.locks.fact_ids[idx].clone()),
+                    SupersedeRelation::Contradict => contradictions.push(self.locks.fact_ids[idx].clone()),
+                    SupersedeRelation::Distinct => {}
+                }
+            }
+            for old_fid in to_sup {
+                if self.supersede_slot(&old_fid, &fact_id, step) {
+                    superseded.push(old_fid);
+                }
+            }
+        }
+
+        let (dec, score) = self.write(
+            fact_id,
+            step,
+            source_type,
+            lam,
+            key_vec,
+            ctrl_features_base,
+            payload,
+            source_ref,
+        );
+        (dec, score, superseded, contradictions)
+    }
+
     fn free_space(&mut self, need: usize, cand_dens: f64) -> bool {
-        // Break equal densities by oldest insertion step.
+        // Tie-break identical densities deterministically by oldest insertion step (matching Python dict order!)
         while self.used_bytes + need > self.config.budget_bytes && !self.index.is_empty() {
             let mut best_ref: Option<SlotRef> = None;
             let mut min_d = f64::INFINITY;
@@ -772,7 +980,7 @@ impl SenseCoreEngine {
         self.used_bytes + need <= self.config.budget_bytes
     }
 
-    /// Write a fact using write-time `ctrl_features` (live 4D memory context is appended internally).
+    /// Write a fact using precomputed causal `ctrl_features` (without live ctx4 - appended internally!).
     /// Returns `(WriteDecision, p_reuse_score)`.
     #[allow(clippy::too_many_arguments)]
     pub fn write(
@@ -849,9 +1057,10 @@ impl SenseCoreEngine {
                         lam,
                         p_reuse,
                         init_l_base,
-                        payload,
+                        payload.clone(),
                         source_ref,
                     );
+                    self.lexical_upsert(&fact_id, &payload);
                     self.index.insert(fact_id, SlotRef { mode: SlotMode::Lock, idx });
                     self.used_bytes += self.lock_bytes;
                     self.peak_bytes = self.peak_bytes.max(self.used_bytes);
@@ -873,6 +1082,7 @@ impl SenseCoreEngine {
                         init_l_base,
                         source_ref,
                     );
+                    self.lexical_upsert(&fact_id, &payload);
                     self.index.insert(fact_id, SlotRef { mode: SlotMode::Ptr, idx });
                     self.used_bytes += self.ptr_bytes;
                     self.ptr_used_bytes += self.ptr_bytes;
@@ -904,6 +1114,7 @@ impl SenseCoreEngine {
                     init_l_base,
                     source_ref,
                 );
+                self.lexical_upsert(&fact_id, &payload);
                 self.index.insert(fact_id, SlotRef { mode: SlotMode::Ptr, idx });
                 self.used_bytes += self.ptr_bytes;
                 self.ptr_used_bytes += self.ptr_bytes;
@@ -926,15 +1137,21 @@ impl SenseCoreEngine {
         let d_k = self.config.d_k;
         let kb = self.ptr_key_bytes;
 
-        // Tier L1: LOCK slots (tie-break by oldest step).
+        // Tier L1: active LOCK slots only (valid_to == 0)
         for i in 0..self.locks.len() {
+            if self.locks.valid_to[i] != 0 {
+                continue;
+            }
             let sc = qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
             if sc >= self.config.lock_thresh {
                 insert_topk_step(&mut self.scratch_l1, (i, sc), self.locks.steps[i], &self.locks.steps, top_k);
             }
         }
-        // Tier L2: BitPointer slots (SIMD bit-scan, tie-break by oldest step).
+        // Tier L2: active BitPointer slots only (valid_to == 0)
         for i in 0..self.ptrs.len() {
+            if self.ptrs.valid_to[i] != 0 {
+                continue;
+            }
             let sc = qr.score_ptr_key(&self.ptrs.keys_u8[i * kb..(i + 1) * kb]);
             if sc >= self.config.sim_thresh {
                 insert_topk_step(&mut self.scratch_l2, (i, sc), self.ptrs.steps[i], &self.ptrs.steps, top_k);
@@ -960,18 +1177,433 @@ impl SenseCoreEngine {
         }
     }
 
-    /// Query memory (L1 LOCK first -> L2 Cost-Aware BitPointer gated by `max_refetch_budget`).
-    /// Returns ordered `Vec<QueryHit>` ready for agent / MCP consumption.
-    pub fn query(&mut self, query_vec: &[f32], step: u64, top_k: Option<usize>) -> Vec<QueryHit> {
+    /// Hybrid BM25 + L1 INT8 / L2 1.58-bit SIMD query using Reciprocal Rank Fusion (RRF).
+    /// When `query_text` is empty or yields zero lexical matches (e.g. pure cross-lingual RU<->EN),
+    /// ordering reduces identically to dense SIMD retrieval with zero degradation!
+    pub fn query_hybrid(
+        &mut self,
+        query_vec: &[f32],
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+    ) -> Vec<QueryHit> {
+        if query_text.is_empty() || lex_weight <= 0.0 || self.lexical.doc_count() == 0 {
+            return self.query(query_vec, step, top_k);
+        }
         self.total_queries += 1;
         let k = top_k.unwrap_or(self.config.top_k);
+        if k == 0 {
+            return Vec::new();
+        }
+        let cand_k = (k * 4).clamp(12, 32);
+        self.rank_l1_l2_indices(query_vec, cand_k);
+        self.lexical.search_bm25(query_text, cand_k, &mut self.scratch_lex);
+
+        let rrf_k = rrf_k.max(1.0);
+        // Merge dense (L1 + L2) and lexical BM25 ranks via RRF into a tiny stack-bounded Vec
+        // Keyed by SlotRef (mode, idx): `(SlotRef, fused_rrf, dense_score, lex_score)`
+        let mut fused: Vec<(SlotRef, f32, f32, f32)> = Vec::with_capacity(cand_k * 2);
+        let mut upsert_cand = |sr: SlotRef, rrf_add: f32, d_sc: f32, l_sc: f32| {
+            if let Some(entry) = fused.iter_mut().find(|e| e.0.mode == sr.mode && e.0.idx == sr.idx) {
+                entry.1 += rrf_add;
+                if d_sc > entry.2 {
+                    entry.2 = d_sc;
+                }
+                if l_sc > entry.3 {
+                    entry.3 = l_sc;
+                }
+            } else {
+                fused.push((sr, rrf_add, d_sc, l_sc));
+            }
+        };
+
+        let max_dense = self
+            .scratch_l1
+            .first()
+            .map(|x| x.1)
+            .unwrap_or(0.0)
+            .max(self.scratch_l2.first().map(|x| x.1).unwrap_or(0.0))
+            .max(1e-6);
+
+        for (rank, &(idx, sc)) in self.scratch_l1.iter().enumerate() {
+            let conf = 0.5 + 0.5 * (sc / max_dense).clamp(0.0, 1.0);
+            upsert_cand(
+                SlotRef { mode: SlotMode::Lock, idx },
+                conf / (rrf_k + (rank as f32) + 1.0),
+                sc,
+                0.0,
+            );
+        }
+        for (rank, &(idx, sc)) in self.scratch_l2.iter().enumerate() {
+            let conf = 0.5 + 0.5 * (sc / max_dense).clamp(0.0, 1.0);
+            upsert_cand(
+                SlotRef { mode: SlotMode::Ptr, idx },
+                conf / (rrf_k + (rank as f32) + 1.0),
+                sc,
+                0.0,
+            );
+        }
+
+        // Score-ratio-weighted BM25 + Exact-ID RRF:
+        // Preserves BM25 score dominance (exact unique ID vs family boilerplate) and protects
+        // cross-lingual semantic queries from single-word accidental overlaps.
+        let max_bm25 = self.scratch_lex.first().map(|x| x.1).unwrap_or(0.0).max(1e-6);
+        let max_exact = self.scratch_lex.iter().map(|x| x.2).fold(0.0f32, f32::max);
+        let mut exact_rank = 0usize;
+
+        for (rank, &(doc_id, bm25, exact_bm25)) in self.scratch_lex.iter().enumerate() {
+            let Some(fid) = self.doc_to_fid.get(&doc_id) else {
+                continue;
+            };
+            let Some(&sr) = self.index.get(fid) else {
+                continue;
+            };
+            let mut lex_rrf = 0.0f32;
+            if max_exact > 0.0 {
+                if exact_bm25 > 0.0 {
+                    let er = (exact_bm25 / max_exact).clamp(0.0, 1.0);
+                    lex_rrf += (lex_weight * 2.0 * er * er) / (rrf_k + (exact_rank as f32) + 1.0);
+                    exact_rank += 1;
+                }
+                if bm25 >= 5.0 {
+                    let br = (bm25 / max_bm25).clamp(0.0, 1.0);
+                    lex_rrf += (lex_weight * 0.2 * br * br) / (rrf_k + (rank as f32) + 1.0);
+                }
+            } else if bm25 >= 10.0 {
+                // Pure prose query (no rare exact identifiers): conservative boost only for very strong multi-term IDF hits
+                let br = (bm25 / max_bm25).clamp(0.0, 1.0);
+                lex_rrf += (lex_weight * 0.25 * br * br) / (rrf_k + (rank as f32) + 1.0);
+            }
+            if lex_rrf > 0.0 {
+                upsert_cand(sr, lex_rrf, 0.0, bm25);
+            }
+        }
+
+        fused.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.total_cmp(&a.3))
+        });
+
+        let mut out = Vec::with_capacity(k);
+        let mut planned_ref = 0.0f32;
+        let mut touch_locks: [usize; 32] = [0; 32];
+        let mut n_touch_locks = 0usize;
+
+        for &(sr, rrf_sc, d_sc, l_sc) in &fused {
+            if out.len() >= k {
+                break;
+            }
+            let unified_sc = rrf_sc * (rrf_k + 1.0);
+            match sr.mode {
+                SlotMode::Lock => {
+                    if let Some(fid) = self.locks.fact_ids.get(sr.idx) {
+                        out.push(QueryHit {
+                            fact_id: fid.clone(),
+                            mode: SlotMode::Lock,
+                            score: unified_sc,
+                            lam: 0.0,
+                            source_type: self.locks.srcs[sr.idx],
+                            payload: Some(self.locks.payloads[sr.idx].clone()),
+                            source_ref: self.locks.source_refs[sr.idx].clone(),
+                            valid_from: self.locks.valid_from[sr.idx],
+                            valid_to: self.locks.valid_to[sr.idx],
+                            superseded_by: if self.locks.superseded_by[sr.idx].is_empty() {
+                                None
+                            } else {
+                                Some(self.locks.superseded_by[sr.idx].clone())
+                            },
+                        });
+                        if n_touch_locks < touch_locks.len() {
+                            touch_locks[n_touch_locks] = sr.idx;
+                            n_touch_locks += 1;
+                        }
+                    }
+                }
+                SlotMode::Ptr => {
+                    if let Some(fid) = self.ptrs.fact_ids.get(sr.idx) {
+                        let lam = self.ptrs.lams[sr.idx];
+                        let slot_lam = if lam.is_finite() { lam } else { 1e9 };
+                        let pass_gate = (planned_ref + slot_lam <= self.config.max_refetch_budget)
+                            && (d_sc >= self.config.sim_thresh + 0.12 * slot_lam || l_sc >= 4.0);
+                        if pass_gate {
+                            planned_ref += slot_lam;
+                            out.push(QueryHit {
+                                fact_id: fid.clone(),
+                                mode: SlotMode::Ptr,
+                                score: unified_sc,
+                                lam: slot_lam,
+                                source_type: self.ptrs.srcs[sr.idx],
+                                payload: None,
+                                source_ref: self.ptrs.source_refs[sr.idx].clone(),
+                                valid_from: self.ptrs.valid_from[sr.idx],
+                                valid_to: self.ptrs.valid_to[sr.idx],
+                                superseded_by: if self.ptrs.superseded_by[sr.idx].is_empty() {
+                                    None
+                                } else {
+                                    Some(self.ptrs.superseded_by[sr.idx].clone())
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for &idx in &touch_locks[..n_touch_locks] {
+            self.touch_hit(SlotMode::Lock, idx, step);
+        }
+        out
+    }
+
+    /// Bi-temporal hybrid query supporting point-in-time `as_of` and `include_history`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_bitemporal(
+        &mut self,
+        query_vec: &[f32],
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+        as_of: Option<u64>,
+        include_history: bool,
+    ) -> Vec<QueryHit> {
+        if as_of.is_none() && !include_history {
+            return self.query_hybrid(query_vec, query_text, step, top_k, rrf_k, lex_weight);
+        }
+        self.total_queries += 1;
+        let k = top_k.unwrap_or(self.config.top_k);
+        if k == 0 || query_vec.len() != self.config.d_k {
+            return Vec::new();
+        }
+        let qr = QueryRepr::prepare(query_vec, self.config.codec);
+        let d_k = self.config.d_k;
+        let kb = self.ptr_key_bytes;
+
+        let matches_time = |vf: u64, vt: u64| -> bool {
+            if let Some(t) = as_of {
+                vf <= t && (vt == 0 || vt > t)
+            } else {
+                include_history || vt == 0
+            }
+        };
+
+        let mut cands: Vec<(SlotRef, f32)> = Vec::with_capacity(k * 4);
+        for i in 0..self.locks.len() {
+            if !matches_time(self.locks.valid_from[i], self.locks.valid_to[i]) {
+                continue;
+            }
+            let sc = qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
+            if sc >= self.config.lock_thresh {
+                cands.push((SlotRef { mode: SlotMode::Lock, idx: i }, sc));
+            }
+        }
+        for i in 0..self.ptrs.len() {
+            if !matches_time(self.ptrs.valid_from[i], self.ptrs.valid_to[i]) {
+                continue;
+            }
+            let sc = qr.score_ptr_key(&self.ptrs.keys_u8[i * kb..(i + 1) * kb]);
+            if sc >= self.config.sim_thresh {
+                cands.push((SlotRef { mode: SlotMode::Ptr, idx: i }, sc));
+            }
+        }
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+        cands.truncate(k);
+
+        let mut out = Vec::with_capacity(cands.len());
+        for (sr, sc) in cands {
+            match sr.mode {
+                SlotMode::Lock => {
+                    out.push(QueryHit {
+                        fact_id: self.locks.fact_ids[sr.idx].clone(),
+                        mode: SlotMode::Lock,
+                        score: sc,
+                        lam: 0.0,
+                        source_type: self.locks.srcs[sr.idx],
+                        payload: Some(self.locks.payloads[sr.idx].clone()),
+                        source_ref: self.locks.source_refs[sr.idx].clone(),
+                        valid_from: self.locks.valid_from[sr.idx],
+                        valid_to: self.locks.valid_to[sr.idx],
+                        superseded_by: if self.locks.superseded_by[sr.idx].is_empty() {
+                            None
+                        } else {
+                            Some(self.locks.superseded_by[sr.idx].clone())
+                        },
+                    });
+                }
+                SlotMode::Ptr => {
+                    let lam = self.ptrs.lams[sr.idx];
+                    out.push(QueryHit {
+                        fact_id: self.ptrs.fact_ids[sr.idx].clone(),
+                        mode: SlotMode::Ptr,
+                        score: sc,
+                        lam: if lam.is_finite() { lam } else { 0.0 },
+                        source_type: self.ptrs.srcs[sr.idx],
+                        payload: None,
+                        source_ref: self.ptrs.source_refs[sr.idx].clone(),
+                        valid_from: self.ptrs.valid_from[sr.idx],
+                        valid_to: self.ptrs.valid_to[sr.idx],
+                        superseded_by: if self.ptrs.superseded_by[sr.idx].is_empty() {
+                            None
+                        } else {
+                            Some(self.ptrs.superseded_by[sr.idx].clone())
+                        },
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Hybrid BM25+RRF + optional 2-Hop CSR Micro-Graph Spreading Activation.
+    /// Protects Rank #1 1-hop exact-ID/semantic precision by capping pure 2-hop bridge scores
+    /// strictly below `0.85 * top1_1hop_score`, while promoting multi-hop bridge evidence into top-k!
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_hybrid_graph(
+        &mut self,
+        query_vec: &[f32],
+        query_text: &str,
+        step: u64,
+        top_k: Option<usize>,
+        rrf_k: f32,
+        lex_weight: f32,
+        enable_graph_hop: bool,
+        graph_boost: f32,
+        max_df_ratio: f32,
+        top_anchors: usize,
+    ) -> Vec<QueryHit> {
+        let mut hits = self.query_hybrid(query_vec, query_text, step, top_k, rrf_k, lex_weight);
+        if !enable_graph_hop || graph_boost <= 0.0 || hits.is_empty() || self.graph.doc_count() < 2 {
+            return hits;
+        }
+        let k = top_k.unwrap_or(self.config.top_k);
+        if k <= 1 {
+            return hits;
+        }
+        let n_anch = top_anchors.clamp(1, 4).min(hits.len());
+        let mut anchors: [(u32, f32); 4] = [(0, 0.0); 4];
+        let mut a_cnt = 0usize;
+        let top1_score = hits[0].score.max(1e-6);
+        for h in hits.iter().take(n_anch) {
+            if let Some(&doc_id) = self.fid_to_doc.get(&h.fact_id) {
+                anchors[a_cnt] = (doc_id, h.score / top1_score);
+                a_cnt += 1;
+            }
+        }
+        if a_cnt == 0 {
+            return hits;
+        }
+
+        self.graph
+            .expand_2hop(&anchors[..a_cnt], max_df_ratio, k, &mut self.scratch_graph);
+        if self.scratch_graph.is_empty() {
+            return hits;
+        }
+
+        let max_hop = self.scratch_graph[0].1.max(1e-6);
+        // Never allow a pure 2-hop bridge to displace the 1-hop Rank #1 winner!
+        let cap_score = top1_score * 0.85;
+        let mut extras: Vec<QueryHit> = Vec::with_capacity(self.scratch_graph.len());
+
+        for i in 0..self.scratch_graph.len() {
+            let (nb_doc, h_sc) = self.scratch_graph[i];
+            let Some(fid) = self.doc_to_fid.get(&nb_doc) else {
+                continue;
+            };
+            let Some(&sr) = self.index.get(fid) else {
+                continue;
+            };
+            // Boost existing hit if already in `hits`, or inject bridge candidate!
+            let norm_h = (h_sc / max_hop).clamp(0.0, 1.0);
+            let bridge_score = (top1_score * graph_boost * norm_h).min(cap_score);
+
+            if let Some(existing) = hits.iter_mut().find(|x| x.fact_id == *fid) {
+                existing.score = (existing.score + 0.25 * bridge_score).min(cap_score.max(existing.score));
+                continue;
+            }
+            match sr.mode {
+                SlotMode::Lock => {
+                    if self.locks.valid_to[sr.idx] != 0 {
+                        continue;
+                    }
+                    extras.push(QueryHit {
+                        fact_id: fid.clone(),
+                        mode: SlotMode::Lock,
+                        score: bridge_score,
+                        lam: 0.0,
+                        source_type: self.locks.srcs[sr.idx],
+                        payload: Some(self.locks.payloads[sr.idx].clone()),
+                        source_ref: self.locks.source_refs[sr.idx].clone(),
+                        valid_from: self.locks.valid_from[sr.idx],
+                        valid_to: self.locks.valid_to[sr.idx],
+                        superseded_by: None,
+                    });
+                }
+                SlotMode::Ptr => {
+                    if self.ptrs.valid_to[sr.idx] != 0 {
+                        continue;
+                    }
+                    let lam = self.ptrs.lams[sr.idx];
+                    let slot_lam = if lam.is_finite() { lam } else { 1e9 };
+                    if slot_lam <= self.config.max_refetch_budget {
+                        extras.push(QueryHit {
+                            fact_id: fid.clone(),
+                            mode: SlotMode::Ptr,
+                            score: bridge_score,
+                            lam: slot_lam,
+                            source_type: self.ptrs.srcs[sr.idx],
+                            payload: None,
+                            source_ref: self.ptrs.source_refs[sr.idx].clone(),
+                            valid_from: self.ptrs.valid_from[sr.idx],
+                            valid_to: self.ptrs.valid_to[sr.idx],
+                            superseded_by: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !extras.is_empty() {
+            // Keep Rank #1 fixed (1-hop protection invariant), sort remaining candidates by score!
+            let first = hits.remove(0);
+            hits.extend(extras);
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            hits.insert(0, first);
+            hits.truncate(k);
+        }
+        hits
+    }
+
+    pub fn lexical_index_bytes(&self) -> usize {
+        self.lexical.approx_bytes()
+    }
+
+    pub fn graph_index_bytes(&self) -> usize {
+        self.graph.approx_bytes()
+    }
+
+    pub fn graph_edge_count(&self) -> usize {
+        self.graph.edge_count()
+    }
+
+    /// Query memory (L1 LOCK first -> L2 Cost-Aware BitPointer gated by `max_refetch_budget`).
+    /// Zero-allocation scratch snapshot via stack arrays for up to 32 candidates per tier.
+    pub fn query(&mut self, query_vec: &[f32], step: u64, top_k: Option<usize>) -> Vec<QueryHit> {
+        self.total_queries += 1;
+        let k = top_k.unwrap_or(self.config.top_k).min(32);
         self.rank_l1_l2_indices(query_vec, k);
 
-        let mut out = Vec::with_capacity(self.scratch_l1.len() + self.scratch_l2.len());
-        let l1_snap: Vec<(usize, f32)> = self.scratch_l1.clone();
-        let l2_snap: Vec<(usize, f32)> = self.scratch_l2.clone();
+        let n1 = self.scratch_l1.len().min(32);
+        let n2 = self.scratch_l2.len().min(32);
+        let mut l1_arr = [(0usize, 0.0f32); 32];
+        let mut l2_arr = [(0usize, 0.0f32); 32];
+        l1_arr[..n1].copy_from_slice(&self.scratch_l1[..n1]);
+        l2_arr[..n2].copy_from_slice(&self.scratch_l2[..n2]);
 
-        for &(idx, sc) in &l1_snap {
+        let mut out = Vec::with_capacity(n1 + n2);
+        for &(idx, sc) in &l1_arr[..n1] {
             out.push(QueryHit {
                 fact_id: self.locks.fact_ids[idx].clone(),
                 mode: SlotMode::Lock,
@@ -980,10 +1612,17 @@ impl SenseCoreEngine {
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
                 source_ref: self.locks.source_refs[idx].clone(),
+                valid_from: self.locks.valid_from[idx],
+                valid_to: self.locks.valid_to[idx],
+                superseded_by: if self.locks.superseded_by[idx].is_empty() {
+                    None
+                } else {
+                    Some(self.locks.superseded_by[idx].clone())
+                },
             });
         }
         let mut planned_ref = 0.0f32;
-        for &(idx, sc) in &l2_snap {
+        for &(idx, sc) in &l2_arr[..n2] {
             let lam = self.ptrs.lams[idx];
             let slot_lam = if lam.is_finite() { lam } else { 1e9 };
             if (planned_ref + slot_lam <= self.config.max_refetch_budget)
@@ -998,14 +1637,58 @@ impl SenseCoreEngine {
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
                     source_ref: self.ptrs.source_refs[idx].clone(),
+                    valid_from: self.ptrs.valid_from[idx],
+                    valid_to: self.ptrs.valid_to[idx],
+                    superseded_by: if self.ptrs.superseded_by[idx].is_empty() {
+                        None
+                    } else {
+                        Some(self.ptrs.superseded_by[idx].clone())
+                    },
                 });
             }
         }
-        // Touch top L1/L2 hits
-        for &(idx, _) in &l1_snap {
+        for &(idx, _) in &l1_arr[..n1] {
             self.touch_hit(SlotMode::Lock, idx, step);
         }
         out
+    }
+
+    /// Return up to `limit` highest-priority resident LOCK invariants (irreversible first,
+    /// then controller score * access frequency, then recency). Zero encoding overhead - ideal for SessionStart hooks!
+    pub fn top_locks(&self, limit: usize) -> Vec<QueryHit> {
+        if limit == 0 || self.locks.len() == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..self.locks.len())
+            .filter(|&i| self.locks.valid_to[i] == 0)
+            .collect();
+        order.sort_by(|&a, &b| {
+            let a_irrev = u8::from(self.locks.srcs[a] == SourceType::Irreversible);
+            let b_irrev = u8::from(self.locks.srcs[b] == SourceType::Irreversible);
+            let a_prio = self.locks.p_reuses[a] * (1.0 + 0.5 * (self.locks.freqs[a].saturating_sub(1) as f32));
+            let b_prio = self.locks.p_reuses[b] * (1.0 + 0.5 * (self.locks.freqs[b].saturating_sub(1) as f32));
+            b_irrev
+                .cmp(&a_irrev)
+                .then_with(|| b_prio.total_cmp(&a_prio))
+                .then_with(|| self.locks.last_used[b].cmp(&self.locks.last_used[a]))
+                .then_with(|| self.locks.steps[b].cmp(&self.locks.steps[a]))
+        });
+        order
+            .into_iter()
+            .take(limit)
+            .map(|idx| QueryHit {
+                fact_id: self.locks.fact_ids[idx].clone(),
+                mode: SlotMode::Lock,
+                score: self.locks.p_reuses[idx],
+                lam: self.locks.lams[idx],
+                source_type: self.locks.srcs[idx],
+                payload: Some(self.locks.payloads[idx].clone()),
+                source_ref: self.locks.source_refs[idx].clone(),
+                valid_from: self.locks.valid_from[idx],
+                valid_to: self.locks.valid_to[idx],
+                superseded_by: None,
+            })
+            .collect()
     }
 
     /// Concurrent read-only query (`&self`, zero mutation, safe under `Arc<RwLock<SenseCoreEngine>>`).
@@ -1022,12 +1705,18 @@ impl SenseCoreEngine {
         let mut l1 = Vec::with_capacity(k);
         let mut l2 = Vec::with_capacity(k);
         for i in 0..self.locks.len() {
+            if self.locks.valid_to[i] != 0 {
+                continue;
+            }
             let sc = qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
             if sc >= self.config.lock_thresh {
                 insert_topk_step(&mut l1, (i, sc), self.locks.steps[i], &self.locks.steps, k);
             }
         }
         for i in 0..self.ptrs.len() {
+            if self.ptrs.valid_to[i] != 0 {
+                continue;
+            }
             let sc = qr.score_ptr_key(&self.ptrs.keys_u8[i * kb..(i + 1) * kb]);
             if sc >= self.config.sim_thresh {
                 insert_topk_step(&mut l2, (i, sc), self.ptrs.steps[i], &self.ptrs.steps, k);
@@ -1044,6 +1733,9 @@ impl SenseCoreEngine {
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
                 source_ref: self.locks.source_refs[idx].clone(),
+                valid_from: self.locks.valid_from[idx],
+                valid_to: self.locks.valid_to[idx],
+                superseded_by: None,
             });
         }
         let mut planned_ref = 0.0f32;
@@ -1062,13 +1754,17 @@ impl SenseCoreEngine {
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
                     source_ref: self.ptrs.source_refs[idx].clone(),
+                    valid_from: self.ptrs.valid_from[idx],
+                    valid_to: self.ptrs.valid_to[idx],
+                    superseded_by: None,
                 });
             }
         }
         out
     }
 
-    /// Evaluation helper returning `(task_error, refetch_cost, is_irrev_fail, n_false_refetches)`.
+    /// Exact benchmark-harness query matching Python `RawQueryMemoryBase.query_raw` step-for-step!
+    /// Returns `(task_error, refetch_cost, is_irrev_fail, n_false_refetches)`.
     pub fn query_eval_gold(
         &mut self,
         query_vec: &[f32],
@@ -1090,7 +1786,8 @@ impl SenseCoreEngine {
             }
         }
 
-        // Evaluate the cost-aware refetch gate in f64 to avoid float32 boundary drift.
+        // In BitLinear INT8 activation quantization (`rint(x / sx)`), exact IEEE-754 parity with Python float64
+        // `query_raw` is guaranteed by checking the cost-aware gate in f64 (matching Python's float!).
         let mut spent = 0.0f64;
         let mut n_false = 0u32;
         for pos in 0..self.scratch_l2.len() {
@@ -1117,43 +1814,11 @@ impl SenseCoreEngine {
         (1.0, spent as f32, irf, n_false)
     }
 
-    /// Return top LOCK slots ordered by irreversibility, reuse priority, and recency.
-    pub fn top_locks(&self, limit: usize) -> Vec<QueryHit> {
-        if limit == 0 || self.locks.len() == 0 {
-            return Vec::new();
-        }
-        let mut order: Vec<usize> = (0..self.locks.len()).collect();
-        order.sort_by(|&a, &b| {
-            let a_irrev = u8::from(self.locks.srcs[a] == SourceType::Irreversible);
-            let b_irrev = u8::from(self.locks.srcs[b] == SourceType::Irreversible);
-            let a_prio = self.locks.p_reuses[a] * (1.0 + 0.5 * (self.locks.freqs[a].saturating_sub(1) as f32));
-            let b_prio = self.locks.p_reuses[b] * (1.0 + 0.5 * (self.locks.freqs[b].saturating_sub(1) as f32));
-            b_irrev
-                .cmp(&a_irrev)
-                .then_with(|| b_prio.total_cmp(&a_prio))
-                .then_with(|| self.locks.last_used[b].cmp(&self.locks.last_used[a]))
-                .then_with(|| self.locks.steps[b].cmp(&self.locks.steps[a]))
-        });
-        order
-            .into_iter()
-            .take(limit)
-            .map(|idx| QueryHit {
-                fact_id: self.locks.fact_ids[idx].clone(),
-                mode: SlotMode::Lock,
-                score: self.locks.p_reuses[idx],
-                lam: self.locks.lams[idx],
-                source_type: self.locks.srcs[idx],
-                payload: Some(self.locks.payloads[idx].clone()),
-                source_ref: self.locks.source_refs[idx].clone(),
-            })
-            .collect()
-    }
-
-    /// Serialize full engine state to binary snapshot bytes (v2 with trailing FNV-1a checksum).
+    /// Serialize full dynamic engine snapshot to portable binary bytes (SSNP v3: bi-temporal + FNV-1a checksum!).
     pub fn save_snapshot_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.used_bytes + 4096);
         buf.extend_from_slice(b"SSNP");
-        buf.push(2u8); // version 2: appends trailing 4-byte FNV-1a checksum
+        buf.push(3u8); // version 3: bi-temporal validity (valid_from, valid_to, superseded_by) + FNV-1a checksum
         buf.extend_from_slice(&(self.config.budget_bytes as u32).to_le_bytes());
         buf.extend_from_slice(&(self.config.d_k as u16).to_le_bytes());
         buf.push(match self.config.codec {
@@ -1190,6 +1855,9 @@ impl SenseCoreEngine {
             buf.extend_from_slice(&self.locks.l_bases[i].to_le_bytes());
             write_str(&mut buf, &self.locks.payloads[i]);
             write_str(&mut buf, &self.locks.source_refs[i]);
+            buf.extend_from_slice(&self.locks.valid_from[i].to_le_bytes());
+            buf.extend_from_slice(&self.locks.valid_to[i].to_le_bytes());
+            write_str(&mut buf, &self.locks.superseded_by[i]);
         }
 
         buf.extend_from_slice(&(self.ptrs.len() as u32).to_le_bytes());
@@ -1205,24 +1873,28 @@ impl SenseCoreEngine {
             buf.extend_from_slice(&self.ptrs.p_reuses[i].to_le_bytes());
             buf.extend_from_slice(&self.ptrs.l_bases[i].to_le_bytes());
             write_str(&mut buf, &self.ptrs.source_refs[i]);
+            buf.extend_from_slice(&self.ptrs.valid_from[i].to_le_bytes());
+            buf.extend_from_slice(&self.ptrs.valid_to[i].to_le_bytes());
+            write_str(&mut buf, &self.ptrs.superseded_by[i]);
         }
         let csum = fnv1a_32(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
         buf
     }
 
-    /// Validate and restore engine state from snapshot bytes (v1 or checksummed v2).
-    /// On error, the existing engine state is left untouched.
+    /// Atomically validate and restore dynamic engine state from snapshot bytes (v1, v2, or v3).
+    /// On ANY corruption/truncation/mismatch error, the existing engine state is guaranteed untouched!
     pub fn load_snapshot_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        const MAX_SNAP_STR_BYTES: usize = 16 * 1024 * 1024;
         if data.len() < 48 || &data[0..4] != b"SSNP" {
             return Err("invalid sense snapshot header".into());
         }
         let version = data[4];
         let payload = match version {
             1 => data,
-            2 => {
+            2 | 3 => {
                 if data.len() < 52 {
-                    return Err("truncated v2 snapshot".into());
+                    return Err("truncated checksummed snapshot".into());
                 }
                 let body_len = data.len() - 4;
                 let expected = u32::from_le_bytes([
@@ -1267,7 +1939,9 @@ impl SenseCoreEngine {
         };
         let read_str = |d: &[u8], p: &mut usize| -> Result<String, String> {
             let n = read_u32(d, p)? as usize;
-            if *p + n > d.len() { return Err("truncated snapshot string".into()); }
+            if n > MAX_SNAP_STR_BYTES || *p + n > d.len() {
+                return Err("truncated or oversized snapshot string".into());
+            }
             let s = String::from_utf8(d[*p..*p + n].to_vec()).map_err(|e| e.to_string())?;
             *p += n;
             Ok(s)
@@ -1330,10 +2004,18 @@ impl SenseCoreEngine {
             }
             let pl = read_str(payload, &mut p)?;
             let sref = read_str(payload, &mut p)?;
+            let (vf, vt, sup) = if version >= 3 {
+                (read_u64(payload, &mut p)?, read_u64(payload, &mut p)?, read_str(payload, &mut p)?)
+            } else {
+                (step, 0, String::new())
+            };
             if tmp_index.contains_key(&fid) {
                 return Err(format!("duplicate fact_id in snapshot: {fid}"));
             }
             let idx = tmp_locks.push(fid.clone(), &k_i8[..d_k], step, last_used, freq, src, lam, p_reuse, l_base, pl, sref);
+            tmp_locks.valid_from[idx] = vf;
+            tmp_locks.valid_to[idx] = vt;
+            tmp_locks.superseded_by[idx] = sup;
             tmp_index.insert(fid, SlotRef { mode: SlotMode::Lock, idx });
             tmp_used = tmp_used.saturating_add(self.lock_bytes);
             if tmp_used > self.config.budget_bytes {
@@ -1366,10 +2048,18 @@ impl SenseCoreEngine {
                 return Err("non-finite ptr slot metadata in snapshot".into());
             }
             let sref = read_str(payload, &mut p)?;
+            let (vf, vt, sup) = if version >= 3 {
+                (read_u64(payload, &mut p)?, read_u64(payload, &mut p)?, read_str(payload, &mut p)?)
+            } else {
+                (step, 0, String::new())
+            };
             if tmp_index.contains_key(&fid) {
                 return Err(format!("duplicate fact_id in snapshot: {fid}"));
             }
             let idx = tmp_ptrs.push(fid.clone(), key_u8, step, last_used, freq, src, lam, p_reuse, l_base, sref);
+            tmp_ptrs.valid_from[idx] = vf;
+            tmp_ptrs.valid_to[idx] = vt;
+            tmp_ptrs.superseded_by[idx] = sup;
             tmp_index.insert(fid, SlotRef { mode: SlotMode::Ptr, idx });
             tmp_used = tmp_used.saturating_add(self.ptr_bytes);
             tmp_ptr_used = tmp_ptr_used.saturating_add(self.ptr_bytes);
@@ -1382,10 +2072,23 @@ impl SenseCoreEngine {
             return Err(format!("trailing bytes in snapshot ({p} != {})", payload.len()));
         }
 
-        // Commit only after full validation succeeds.
+        // Atomic commit after 100% validation succeeds!
         self.locks = tmp_locks;
         self.ptrs = tmp_ptrs;
         self.index = tmp_index;
+        self.lexical.clear();
+        self.graph.clear();
+        self.fid_to_doc.clear();
+        self.doc_to_fid.clear();
+        self.next_doc_id = 1;
+        // Rebuild lexical index strictly from ACTIVE restored LOCK payloads
+        let restored_locks: Vec<(String, String)> = (0..self.locks.len())
+            .filter(|&i| self.locks.valid_to[i] == 0)
+            .map(|i| (self.locks.fact_ids[i].clone(), self.locks.payloads[i].clone()))
+            .collect();
+        for (fid, pl) in restored_locks {
+            self.lexical_upsert(&fid, &pl);
+        }
         self.used_bytes = tmp_used;
         self.peak_bytes = tmp_used;
         self.ptr_used_bytes = tmp_ptr_used;

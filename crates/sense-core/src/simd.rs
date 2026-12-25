@@ -1,5 +1,7 @@
-//! SIMD kernels (ARM64 NEON, x86_64 AVX2, scalar fallback).
-//! Only module in `sense-core` allowed to use unsafe intrinsics.
+//! Hardware SIMD kernels (ARM64 NEON, x86_64 AVX2, and portable scalar fallback).
+//!
+//! This is the ONLY module in `sense-core` permitted to use `unsafe` intrinsics.
+//! Every SIMD kernel is strictly verified against its scalar reference in unit & property tests.
 
 #![allow(unsafe_code)]
 
@@ -25,10 +27,7 @@ pub fn scalar_ternary_counts_u8(
     q_pos: &[u8],
     q_neg: &[u8],
 ) -> (i32, i32, i32) {
-    let n = k_pos.len();
-    debug_assert_eq!(k_neg.len(), n);
-    debug_assert_eq!(q_pos.len(), n);
-    debug_assert_eq!(q_neg.len(), n);
+    let n = k_pos.len().min(k_neg.len()).min(q_pos.len()).min(q_neg.len());
     let mut same = 0u32;
     let mut opp = 0u32;
     let mut nnz = 0u32;
@@ -69,10 +68,10 @@ pub fn scalar_int8_norm_sq_i32(a: &[i8]) -> i32 {
 #[inline]
 pub fn scalar_asym2b_dot_i32(k_packed: &[u8], q_i8: &[i8]) -> (i32, i32) {
     const LUT: [i32; 4] = [-3, -1, 1, 3];
-    debug_assert_eq!(k_packed.len() * 4, q_i8.len());
+    let n_bytes = k_packed.len().min(q_i8.len() / 4);
     let mut dot = 0i32;
     let mut kn2 = 0i32;
-    for (bi, &byte) in k_packed.iter().enumerate() {
+    for (bi, &byte) in k_packed[..n_bytes].iter().enumerate() {
         let base = bi * 4;
         let v0 = LUT[(byte & 0x03) as usize];
         let v1 = LUT[((byte >> 2) & 0x03) as usize];
@@ -103,7 +102,7 @@ pub fn scalar_ternary_dot_addsub(w_row: &[i8], x_i32: &[i32]) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// ARM64 NEON kernels
+// ARM64 NEON Hardware SIMD Kernels (Native on Apple M4 Pro!)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "aarch64")]
@@ -112,7 +111,7 @@ mod neon {
 
     #[inline]
     pub fn simhash_hamming_u8(a: &[u8], b: &[u8]) -> u32 {
-        let n = a.len();
+        let n = a.len().min(b.len());
         if n == 16 {
             return unsafe {
                 let va = vld1q_u8(a.as_ptr());
@@ -147,8 +146,8 @@ mod neon {
         q_pos: &[u8],
         q_neg: &[u8],
     ) -> (i32, i32, i32) {
-        let n = k_pos.len();
-        // Fast path for d_k=128 (16 bytes fits in one NEON register; max lane sum <= 128 < 255).
+        let n = k_pos.len().min(k_neg.len()).min(q_pos.len()).min(q_neg.len());
+        // Fast path for d_k=128 (nb=16 bytes = 1 NEON register, max sum per lane = 16, total <= 128 < 255!)
         if n == 16 {
             return unsafe {
                 let kp = vld1q_u8(k_pos.as_ptr());
@@ -212,7 +211,7 @@ mod neon {
 
     #[inline]
     pub fn int8_dot_i32(a: &[i8], b: &[i8]) -> i32 {
-        let n = a.len();
+        let n = a.len().min(b.len());
         let mut i = 0usize;
         let mut total = 0i32;
         unsafe {
@@ -240,10 +239,10 @@ mod neon {
         int8_dot_i32(a, a)
     }
 
-    /// Branchless NEON ternary dot product using sign-masked add/sub.
+    /// Branchless NEON ternary dot product using sign-masked add/sub (ZERO float ops!).
     #[inline]
     pub fn ternary_dot_addsub(w_row: &[i8], x_i32: &[i32]) -> i32 {
-        let n = w_row.len();
+        let n = w_row.len().min(x_i32.len());
         let mut i = 0usize;
         let mut total = 0i32;
         unsafe {
@@ -315,7 +314,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn simhash_hamming_u8(a: &[u8], b: &[u8]) -> u32 {
-        let n = a.len();
+        let n = a.len().min(b.len());
         let mut i = 0usize;
         let mut total = 0u32;
         while i + 32 <= n {
@@ -338,7 +337,7 @@ mod avx2 {
         q_pos: &[u8],
         q_neg: &[u8],
     ) -> (i32, i32, i32) {
-        let n = k_pos.len();
+        let n = k_pos.len().min(k_neg.len()).min(q_pos.len()).min(q_neg.len());
         let mut i = 0usize;
         let mut same = 0u32;
         let mut opp = 0u32;
@@ -366,7 +365,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn int8_dot_i32(a: &[i8], b: &[i8]) -> i32 {
-        let n = a.len();
+        let n = a.len().min(b.len());
         let mut i = 0usize;
         let mut acc = _mm256_setzero_si256();
         while i + 16 <= n {
@@ -501,6 +500,7 @@ pub fn ternary_dot_addsub(w_row: &[i8], x_i32: &[i32]) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

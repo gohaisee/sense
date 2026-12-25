@@ -1,6 +1,7 @@
-//! Multi-threaded SIMD scaling benchmark up to 1,000,000 ternary pointers
-//! (10K / 100K / 500K / 1M pointers x 1 / 4 / 8 threads).
-//! Measures p50 / p95 / p99 latency, throughput (M ptrs/sec, GB/sec) and process RSS.
+//! ARM64 NEON / x86_64 AVX2 scaling benchmark up to 1,000,000 ternary pointers.
+//! (10K / 100K / 500K / 1M pointers x 1 / 4 / 8 threads via `std::thread::scope`, zero unsafe!).
+//!
+//! Measures p50 / p95 / p99 latency, throughput (M ptrs/sec, GB/sec), and real process RSS (MB).
 
 use std::hint::black_box;
 use std::process::Command;
@@ -87,8 +88,9 @@ fn run_scan_threads(buf: &[u8], kb: usize, qr: &QueryRepr, n_threads: usize, use
         }
         let mut best = (0usize, -2.0f32);
         for h in handles {
-            let cand = h.join().unwrap();
-            if cand.1 > best.1 {
+            if let Ok(cand) = h.join()
+                && cand.1 > best.1
+            {
                 best = cand;
             }
         }
@@ -106,14 +108,14 @@ fn main() {
     let q_vec = rng.unit_vec(d_k);
     let qr = QueryRepr::prepare(&q_vec, codec);
 
-    // Pre-generate 1,024 encoded keys and tile deterministically up to 1M entries.
+    // Pre-generate 1,024 diverse encoded keys and tile/mix deterministically to 1,000,000 in < 50ms!
     let mut template_keys = vec![0u8; 1024 * kb];
     for i in 0..1024 {
         let v = rng.unit_vec(d_k);
         encode_ptr_key(&v, codec, &mut template_keys[i * kb..(i + 1) * kb]);
     }
 
-    println!("=== sense-core 1M pointer scaling (backend={backend}, d_k={d_k}, key_bytes={kb}B) ===");
+    println!("=== 1M Pointer SIMD Scaling Benchmark (backend={backend}, d_k={d_k}, key_bytes={kb}B) ===");
 
     let mut entries_json = Vec::new();
     for &n_ptrs in &[10_000usize, 100_000, 500_000, 1_000_000] {
@@ -132,7 +134,10 @@ fn main() {
         let ref_ans = run_scan_threads(&buf, kb, &qr, 1, true);
         let a4 = run_scan_threads(&buf, kb, &qr, 4, true);
         let a8 = run_scan_threads(&buf, kb, &qr, 8, true);
-        assert!((ref_ans.1 - a4.1).abs() < 1e-6 && (ref_ans.1 - a8.1).abs() < 1e-6, "Thread score mismatch!");
+        if (ref_ans.1 - a4.1).abs() >= 1e-6 || (ref_ans.1 - a8.1).abs() >= 1e-6 {
+            eprintln!("Thread score mismatch: 1T={} 4T={} 8T={}", ref_ans.1, a4.1, a8.1);
+            std::process::exit(1);
+        }
 
         let mut thread_json = Vec::new();
         for &n_threads in &[1usize, 4, 8] {

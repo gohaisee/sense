@@ -1,4 +1,4 @@
-//! Searchable bit-key and INT8 key codecs.
+//! Ultra-compact searchable bit-key & INT8 codecs matching `r2b_bitpointer.py` bit-for-bit.
 
 use crate::simd;
 
@@ -74,7 +74,7 @@ pub fn percentile_f32(vals: &[f32], q: f32) -> f32 {
     s[lo] + frac * (s[hi] - s[lo])
 }
 
-/// Pack MSB-first bits into bytes (same bit order as numpy.packbits).
+/// Pack MSB-first bits into bytes, matching `numpy.packbits` bit-for-bit!
 #[inline]
 fn packbits_msb(bits: &[u8], out: &mut [u8]) {
     debug_assert_eq!(bits.len(), out.len() * 8);
@@ -182,7 +182,7 @@ pub fn encode_ptr_key(vec: &[f32], codec: Codec, out: &mut [u8]) {
     }
 }
 
-/// Stack-allocated query representation for d_k <= 512.
+/// Precomputed stack-friendly query representation (ZERO heap allocation for d_k <= 512!).
 pub struct QueryRepr {
     pub d_k: usize,
     pub codec: Codec,
@@ -196,8 +196,7 @@ pub struct QueryRepr {
 
 impl QueryRepr {
     pub fn prepare(query_vec: &[f32], codec: Codec) -> Self {
-        let d_k = query_vec.len();
-        assert!(d_k <= 512 && d_k.is_multiple_of(8), "d_k must be <= 512 and multiple of 8");
+        let d_k = (query_vec.len().min(512) / 8) * 8;
         let mut qr = Self {
             d_k,
             codec,
@@ -208,18 +207,22 @@ impl QueryRepr {
             q_neg: [0u8; 64],
             q_nnz: 0,
         };
-        encode_lock_key_int8(query_vec, &mut qr.q_int8[..d_k]);
+        if d_k == 0 {
+            return qr;
+        }
+        let q_slice = &query_vec[..d_k];
+        encode_lock_key_int8(q_slice, &mut qr.q_int8[..d_k]);
         let nsq = simd::int8_norm_sq_i32(&qr.q_int8[..d_k]);
         qr.q_norm_i8 = (nsq as f32).sqrt() + 1e-8;
 
         let nb = d_k / 8;
         match codec {
             Codec::SimHash1Bit => {
-                encode_ptr_key(query_vec, Codec::SimHash1Bit, &mut qr.q_bits[..nb]);
+                encode_ptr_key(q_slice, Codec::SimHash1Bit, &mut qr.q_bits[..nb]);
             }
             Codec::Ternary158Bit => {
                 let mut tmp = [0u8; 128];
-                encode_ptr_key(query_vec, Codec::Ternary158Bit, &mut tmp[..2 * nb]);
+                encode_ptr_key(q_slice, Codec::Ternary158Bit, &mut tmp[..2 * nb]);
                 qr.q_pos[..nb].copy_from_slice(&tmp[..nb]);
                 qr.q_neg[..nb].copy_from_slice(&tmp[nb..2 * nb]);
                 let mut nnz = 0u32;

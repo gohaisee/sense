@@ -1,5 +1,7 @@
-//! 1.58-bit Residual BitLinear controller ({-1, 0, +1}) with `.sbit` serialization.
-//! Runs ternary matvec with integer add/sub only (no float multiplies on weight matrices).
+//! Pure CPU 1.58-bit Residual BitLinear Controller (`{-1, 0, +1}`) with `.sbit` serialization.
+//!
+//! Matches `CPUNativeController` (`r2b_controller.py`) and `StandaloneTernaryController`
+//! (`sense_memory_engine.py`) with zero floating-point multiplications on ternary weight matrices!
 
 use crate::sbit::{
     SBIT_MAGIC, SBIT_VERSION, f16_to_f32, f32_to_f16, fnv1a_32, pack_trits_base3, unpack_trits_base3,
@@ -135,7 +137,7 @@ impl TernaryController {
         }
         let xi_s = &xi[..self.in_dim];
 
-        // Residual skip path: ternary add/sub only.
+        // Residual skip path: multiplication-free ternary add/sub!
         let dot_s = if use_simd {
             simd::ternary_dot_addsub(&self.ws_t, xi_s)
         } else {
