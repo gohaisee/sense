@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn test_micro_graph_2hop_bridge_and_hub_suppression() {
         let mut g = MicroGraph::new();
-        g.upsert(1, "Service `korpu-billing` publishes events to RabbitMQ queue `billing.settlement.v2`.");
+        g.upsert(1, "Service `billing-svc` publishes events to RabbitMQ queue `billing.settlement.v2`.");
         g.upsert(2, "Queue `billing.settlement.v2` enforces strict max payload 256KB and DLQ TTL 72h.");
         // Add 12 distractors all sharing common hub words (`service`, `queue`, `timeout`)
         for d in 3..=14u32 {

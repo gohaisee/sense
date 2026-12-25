@@ -543,7 +543,7 @@ pub fn check_zero_llm_supersede(old_text: &str, new_text: &str, cos: f32) -> Sup
     let (e_old, n_old) = extract_named_entities_and_nums(old_text);
     let (e_new, n_new) = extract_named_entities_and_nums(new_text);
 
-    // Guard against twin distinct facts (`places` vs `calls`, `BE-501` vs `BE-502`, `Korpu` vs `Sport`)
+    // Guard against twin distinct facts (`places` vs `calls`, `BE-501` vs `BE-502`, `TenantA` vs `TenantB`)
     if !e_old.is_empty() && !e_new.is_empty() {
         let shared = e_old.iter().filter(|h| e_new.binary_search(h).is_ok()).count();
         if shared == 0 {
