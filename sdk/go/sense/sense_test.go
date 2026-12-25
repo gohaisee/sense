@@ -41,7 +41,7 @@ func TestEngineHybridBiTemporalSnapshotAndDoubleClose(t *testing.T) {
 	v1 := unitVec(128, 1)
 	dec, _, err := eng.Write(
 		"pg_v1", 10, SourceIrreversible, float32(math.Inf(1)), v1, nil,
-		"PgBouncer max_client_conn for korpu-ledger is configured to 200 connections.",
+		"PgBouncer max_client_conn for ledger-svc is configured to 200 connections.",
 		"doc://pg_v1", true,
 	)
 	if err != nil || dec != DecisionLock {
@@ -51,7 +51,7 @@ func TestEngineHybridBiTemporalSnapshotAndDoubleClose(t *testing.T) {
 	// Update with DIFFERENT fact_id + autoSupersede=true -> archives pg_v1!
 	dec2, _, err := eng.Write(
 		"pg_v2", 20, SourceIrreversible, float32(math.Inf(1)), v1, nil,
-		"PgBouncer max_client_conn for korpu-ledger updated to 1200 connections instead of 200.",
+		"PgBouncer max_client_conn for ledger-svc updated to 1200 connections instead of 200.",
 		"doc://pg_v2", true,
 	)
 	if err != nil || dec2 != DecisionLock {
@@ -59,7 +59,7 @@ func TestEngineHybridBiTemporalSnapshotAndDoubleClose(t *testing.T) {
 	}
 
 	// Active query must return pg_v2!
-	hit, ok, err := eng.QueryTop1(v1, "PgBouncer max_client_conn korpu-ledger", 25, 0, true)
+	hit, ok, err := eng.QueryTop1(v1, "PgBouncer max_client_conn ledger-svc", 25, 0, true)
 	if err != nil || !ok || hit.FactID != "pg_v2" {
 		t.Fatalf("expected active pg_v2, got hit=%+v ok=%v err=%v", hit, ok, err)
 	}
@@ -101,7 +101,7 @@ func TestCompactZeroLLMAndStrictBudget(t *testing.T) {
 	turns := []CompactTurn{
 		{
 			TurnID: "r1", Role: 1, Kind: 0,
-			Text:       "PgBouncer max_client_conn for korpu-ledger is configured to 200 connections.",
+			Text:       "PgBouncer max_client_conn for ledger-svc is configured to 200 connections.",
 			TokenCount: 16, Lam: float32(math.Inf(1)),
 		},
 		{
@@ -111,7 +111,7 @@ func TestCompactZeroLLMAndStrictBudget(t *testing.T) {
 		},
 		{
 			TurnID: "r2", Role: 1, Kind: 0,
-			Text:       "PgBouncer max_client_conn for korpu-ledger updated to 1200 connections instead of 200.",
+			Text:       "PgBouncer max_client_conn for ledger-svc updated to 1200 connections instead of 200.",
 			TokenCount: 18, Lam: float32(math.Inf(1)),
 		},
 	}
