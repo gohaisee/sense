@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/sense-core", "crates/sense-capi", "crates/sense-py", "crates/sense-cli"]
+members = ["crates/sense-core", "crates/sense-capi", "crates/sense-py", "crates/sense-cli", "crates/sense-daemon"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/gohaisee/sense"

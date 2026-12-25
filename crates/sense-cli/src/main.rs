@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn test_normalize_namespace_and_tools_schema_valid_json() {
-        assert_eq!(normalize_namespace("  Korpu/Sport-API! "), "korpu_sport-api");
+        assert_eq!(normalize_namespace("  Core/Orders-API! "), "core_orders-api");
         assert_eq!(normalize_namespace("..."), "global");
         let parsed = parse_json(TOOLS_LIST_JSON).unwrap();
         let tools = parsed.obj_get("tools").and_then(JsonVal::as_arr).unwrap();
