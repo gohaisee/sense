@@ -7,7 +7,7 @@ date-released: 2026-12-25
 doi: 10.5281/zenodo.25616830
 url: "https://github.com/gohaisee/sense"
 repository-code: "https://github.com/gohaisee/sense"
-license: AGPL-3.0-only
+license: MIT
 authors:
   - family-names: "Bondarev"
     given-names: "Nikita"
