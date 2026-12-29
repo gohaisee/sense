@@ -135,6 +135,23 @@ pub struct TenantManagerConfig {
     pub max_hot_namespaces: usize,
     pub sync_wal_on_write: bool,
     pub online: OnlineConfig,
+    pub lock_thresh: f32,
+    pub sim_thresh: f32,
+}
+
+impl Default for TenantManagerConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: PathBuf::new(),
+            budget_bytes: 32768,
+            d_k: 128,
+            max_hot_namespaces: 512,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            lock_thresh: 0.18,
+            sim_thresh: 0.18,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +163,8 @@ pub struct WriteOutcome {
     pub stats: EngineStats,
     pub superseded_fact_ids: Vec<String>,
     pub contradiction_fact_ids: Vec<String>,
+    pub evicted_fact_ids: Vec<String>,
+    pub downgraded_fact_ids: Vec<String>,
     pub tags: Vec<String>,
     pub step: u64,
     pub write_us: f64,
@@ -169,6 +188,8 @@ pub struct ResolvedHit {
     pub mode: &'static str,
     pub text: Option<String>,
     pub score: f32,
+    pub dense_score: f32,
+    pub lexical_score: f32,
     pub refetched: bool,
     pub refetch_cost: f32,
     pub source_ref: String,
@@ -292,8 +313,8 @@ impl TenantManager {
                 budget_bytes: self.cfg.budget_bytes,
                 d_k: self.cfg.d_k,
                 codec: Codec::Ternary158Bit,
-                sim_thresh: 0.18,
-                lock_thresh: 0.18,
+                sim_thresh: self.cfg.sim_thresh,
+                lock_thresh: self.cfg.lock_thresh,
                 max_refetch_budget: 0.55,
                 top_k: 5,
                 irrev_weight: 3.0,
@@ -735,7 +756,18 @@ impl TenantManager {
             .take(16)
             .collect();
 
-        let (dec, score, sup_ids, contr_ids, st, step, write_us, ctrl_used) = {
+        let (
+            dec,
+            score,
+            sup_ids,
+            contr_ids,
+            evicted_ids,
+            downgraded_ids,
+            st,
+            step,
+            write_us,
+            ctrl_used,
+        ) = {
             let mut slot = handle
                 .slot
                 .lock()
@@ -780,6 +812,8 @@ impl TenantManager {
                 auto_supersede,
                 explicit_supersedes,
             );
+            let ev_ids = slot.engine.last_evicted_fact_ids().to_vec();
+            let dg_ids = slot.engine.last_downgraded_fact_ids().to_vec();
             if !clean_tags.is_empty() && dec != WriteDecision::Evict {
                 slot.engine
                     .set_fact_tags(&fact_id, clean_tags.clone(), &text);
@@ -797,7 +831,7 @@ impl TenantManager {
             } else {
                 Vec::new()
             };
-            (dec, sc, sups, contrs, st, step, write_us, ctrl_vec)
+            (dec, sc, sups, contrs, ev_ids, dg_ids, st, step, write_us, ctrl_vec)
         };
 
         // Journal ALL Irreversible / LOCK / superseding / tagged writes in SWAL v1 to eliminate
@@ -855,6 +889,8 @@ impl TenantManager {
             stats: st,
             superseded_fact_ids: sup_ids,
             contradiction_fact_ids: contr_ids,
+            evicted_fact_ids: evicted_ids,
+            downgraded_fact_ids: downgraded_ids,
             tags: clean_tags,
             step,
             write_us,
@@ -911,6 +947,8 @@ impl TenantManager {
     }
 
     /// Query one namespace and resolve PTR hits via O(1) `SWAL pread`.
+    /// When `min_score` is `Some(ms)`, only hits with `dense_score >= ms || lexical_score >= 4.0`
+    /// are returned.
     #[allow(clippy::too_many_arguments)]
     pub fn query_one(
         &self,
@@ -922,6 +960,7 @@ impl TenantManager {
         as_of: Option<u64>,
         include_history: bool,
         enable_graph_hop: bool,
+        min_score: Option<f32>,
     ) -> Result<(Vec<ResolvedHit>, f64), String> {
         let Some(handle) = self.acquire_tenant(ns, false)? else {
             return Ok((Vec::new(), 0.0));
@@ -982,6 +1021,13 @@ impl TenantManager {
             .read()
             .map_err(|_| "wal read lock poisoned".to_string())?;
         for (h, eng_tags) in raw_hits.into_iter().zip(hit_tags) {
+            if let Some(ms) = min_score
+                && ms.is_finite()
+                && h.dense_score < ms
+                && h.lexical_score < 4.0
+            {
+                continue;
+            }
             let tags = if !eng_tags.is_empty() {
                 eng_tags
             } else {
@@ -994,6 +1040,8 @@ impl TenantManager {
                     mode: "LOCK",
                     text: h.payload,
                     score: h.score,
+                    dense_score: h.dense_score,
+                    lexical_score: h.lexical_score,
                     refetched: false,
                     refetch_cost: 0.0,
                     source_ref: h.source_ref,
@@ -1013,6 +1061,8 @@ impl TenantManager {
                     mode: "PTR",
                     text,
                     score: h.score,
+                    dense_score: h.dense_score,
+                    lexical_score: h.lexical_score,
                     refetched: true,
                     refetch_cost: lam_c,
                     source_ref: h.source_ref,
@@ -1275,6 +1325,7 @@ mod tests {
             max_hot_namespaces: 4,
             sync_wal_on_write: false,
             online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
         };
         let mgr = TenantManager::open(cfg.clone(), None).unwrap();
 
@@ -1317,7 +1368,7 @@ mod tests {
         assert!(mst.cold_evictions >= 8);
 
         let (hits, _) = mgr
-            .query_one("user_000", &unit_vec(128, 1), "ERR_0000", 3, true, None, false, true)
+            .query_one("user_000", &unit_vec(128, 1), "ERR_0000", 3, true, None, false, true, None)
             .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].fact_id, "f_0");
@@ -1325,7 +1376,7 @@ mod tests {
         assert!(mgr.manager_stats().unwrap().cold_reloads >= 1);
 
         let (iso_hits, _) = mgr
-            .query_one("user_000", &unit_vec(128, 12), "ERR_0011", 5, true, None, false, true)
+            .query_one("user_000", &unit_vec(128, 12), "ERR_0011", 5, true, None, false, true, None)
             .unwrap();
         for h in &iso_hits {
             assert_eq!(h.namespace, "user_000");
@@ -1339,7 +1390,7 @@ mod tests {
         assert_eq!(mgr2.manager_stats().unwrap().hot_namespaces, 0);
         assert_eq!(mgr2.manager_stats().unwrap().total_namespaces, 12);
         let (hits2, _) = mgr2
-            .query_one("user_005", &unit_vec(128, 106), "TOK_0005", 3, true, None, false, true)
+            .query_one("user_005", &unit_vec(128, 106), "TOK_0005", 3, true, None, false, true, None)
             .unwrap();
         assert!(!hits2.is_empty());
         assert!(hits2[0].text.as_deref().unwrap_or("").contains("TOK_0005"));
@@ -1357,6 +1408,7 @@ mod tests {
             max_hot_namespaces: 4,
             sync_wal_on_write: false,
             online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
         };
         let mgr = Arc::new(TenantManager::open(cfg, None).unwrap());
 
@@ -1388,7 +1440,7 @@ mod tests {
                     assert!(w.step >= 1);
                     if iter % 4 == 0 {
                         let (hits, _) = m
-                            .query_one(&ns, &v, &format!("M_{tid}_{iter}"), 5, true, None, false, false)
+                            .query_one(&ns, &v, &format!("M_{tid}_{iter}"), 5, true, None, false, false, None)
                             .unwrap();
                         assert!(
                             hits.iter().any(|h| h.fact_id == fid),
@@ -1431,6 +1483,7 @@ mod tests {
             max_hot_namespaces: 4,
             sync_wal_on_write: false,
             online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
         };
         let mgr = TenantManager::open(cfg, None).unwrap();
         let v = unit_vec(128, 9);
@@ -1455,7 +1508,7 @@ mod tests {
 
         // Query strictly by tag token!
         let (hits, _) = mgr
-            .query_one("svc_tags", &unit_vec(128, 777), "tag_alpha_99", 3, true, None, false, false)
+            .query_one("svc_tags", &unit_vec(128, 777), "tag_alpha_99", 3, true, None, false, false, None)
             .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].fact_id, "tagged_1");
@@ -1466,7 +1519,7 @@ mod tests {
         assert!(del.deleted);
         assert!(del.used_bytes < used_after_write);
         let (hits2, _) = mgr
-            .query_one("svc_tags", &v, "tag_alpha_99", 3, true, None, false, false)
+            .query_one("svc_tags", &v, "tag_alpha_99", 3, true, None, false, false, None)
             .unwrap();
         assert!(hits2.is_empty());
 

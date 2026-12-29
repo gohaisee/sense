@@ -29,6 +29,9 @@ fn is_stopword(tok: &str) -> bool {
             | "что" | "как" | "где" | "для" | "при" | "или" | "это" | "его" | "она" | "они"
             | "все" | "под" | "над" | "без" | "про" | "после" | "перед" | "какой" | "какая"
             | "какие" | "сколько" | "почему" | "откуда" | "куда" | "нужно" | "можно"
+            | "в" | "и" | "с" | "к" | "у" | "о" | "а" | "на" | "по" | "не" | "ни" | "из"
+            | "за" | "от" | "до" | "но" | "же" | "ли" | "бы" | "да" | "то" | "во" | "со"
+            | "об" | "ко"
     )
 }
 
@@ -73,7 +76,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
             break;
         }
         let trimmed = raw_piece.trim_matches(['.', ':', '-', '/', '*', '#', '=']);
-        if trimmed.len() < 2 {
+        if trimmed.chars().count() < 2 {
             continue;
         }
 
@@ -95,7 +98,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
                 scratch.push(lc);
             }
         }
-        if scratch.len() >= 2 && !is_stopword(&scratch) {
+        if scratch.chars().count() >= 2 && !is_stopword(&scratch) {
             let exact = is_exact_identifier(&scratch) || has_camel_whole;
             let w: u16 = if exact { 3 } else { 1 };
             out.push((fnv1a_32(scratch.as_bytes()), w));
@@ -110,7 +113,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
                 if out.len() >= max_tokens {
                     break;
                 }
-                if sub.len() < 2 {
+                if sub.chars().count() < 2 {
                     continue;
                 }
                 scratch.clear();
@@ -119,7 +122,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
                         scratch.push(lc);
                     }
                 }
-                if scratch.len() >= 2 && !is_stopword(&scratch) {
+                if scratch.chars().count() >= 2 && !is_stopword(&scratch) {
                     out.push((fnv1a_32(scratch.as_bytes()), 1));
                 }
             }
@@ -139,7 +142,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
             scratch.clear();
             let mut prev_is_lower = false;
             for ch in trimmed.chars() {
-                if prev_is_lower && ch.is_uppercase() && scratch.len() >= 2 {
+                if prev_is_lower && ch.is_uppercase() && scratch.chars().count() >= 2 {
                     if !is_stopword(&scratch) && out.len() < max_tokens {
                         out.push((fnv1a_32(scratch.as_bytes()), 1));
                     }
@@ -152,7 +155,7 @@ pub fn tokenize_to_hashes(text: &str, out: &mut Vec<(u32, u16)>, max_tokens: usi
                 }
                 prev_is_lower = ch.is_lowercase();
             }
-            if scratch.len() >= 2 && !is_stopword(&scratch) && out.len() < max_tokens {
+            if scratch.chars().count() >= 2 && !is_stopword(&scratch) && out.len() < max_tokens {
                 out.push((fnv1a_32(scratch.as_bytes()), 1));
             }
         }
@@ -474,7 +477,7 @@ fn extract_named_entities_and_nums(text: &str) -> (Vec<u32>, Vec<u32>) {
         let after = &rest[s + 1..];
         if let Some(e) = after.find('`') {
             let inner = after[..e].trim();
-            if inner.len() >= 2 {
+            if inner.chars().count() >= 2 {
                 let lc = inner.to_lowercase();
                 ents.push(fnv1a_32(lc.as_bytes()));
             }
@@ -490,7 +493,7 @@ fn extract_named_entities_and_nums(text: &str) -> (Vec<u32>, Vec<u32>) {
         .enumerate()
     {
         let w = raw.trim_matches(['.', ':', '-', '/', '*', '#', '=']);
-        if w.len() < 2 {
+        if w.chars().count() < 2 {
             continue;
         }
         let lc = w.to_lowercase();

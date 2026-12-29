@@ -19,8 +19,35 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 const WAL_MAGIC: [u8; 4] = *b"SWAL";
 const WAL_VERSION: u16 = 1;
@@ -112,7 +139,7 @@ pub struct WalStats {
 /// Crash-safe append-only payload + mutation journal WAL with O(1) `pread` lookup.
 pub struct PayloadWal {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
     write_pos: u64,
     epoch: u64,
     total_records: u64,
@@ -149,7 +176,7 @@ impl PayloadWal {
 
         let mut wal = Self {
             path: path.to_path_buf(),
-            file,
+            file: Some(file),
             write_pos: WAL_HEADER_LEN,
             epoch: 1,
             total_records: 0,
@@ -168,8 +195,7 @@ impl PayloadWal {
         }
 
         let mut hdr = [0u8; 16];
-        wal.file
-            .read_exact_at(&mut hdr, 0)
+        read_exact_at(wal.file_ref()?, &mut hdr, 0)
             .map_err(|e| format!("swal read header failed: {e}"))?;
         let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         if hdr[0..4] != WAL_MAGIC || version != WAL_VERSION {
@@ -187,7 +213,10 @@ impl PayloadWal {
         let mut raw_buf = Vec::new();
         while pos + 8 <= file_len {
             let mut len_bytes = [0u8; 4];
-            if wal.file.read_exact_at(&mut len_bytes, pos).is_err() {
+            let Ok(f_ref) = wal.file_ref() else {
+                break;
+            };
+            if read_exact_at(f_ref, &mut len_bytes, pos).is_err() {
                 break;
             }
             let body_len = u32::from_le_bytes(len_bytes) as usize;
@@ -203,7 +232,7 @@ impl PayloadWal {
                 _ => break,
             };
             raw_buf.resize(total_len, 0u8);
-            if wal.file.read_exact_at(&mut raw_buf, pos).is_err() {
+            if read_exact_at(f_ref, &mut raw_buf, pos).is_err() {
                 break;
             }
             let expected_crc = u32::from_le_bytes([
@@ -232,16 +261,30 @@ impl PayloadWal {
 
         if pos < file_len {
             wal.truncated_tail_bytes = file_len - pos;
-            wal.file
-                .set_len(pos)
+            let f = wal.file_mut()?;
+            f.set_len(pos)
                 .map_err(|e| format!("swal truncate tail failed: {e}"))?;
-            let _ = wal.file.sync_data();
+            let _ = f.sync_data();
         }
         wal.write_pos = pos;
-        wal.file
+        wal.file_mut()?
             .seek(SeekFrom::Start(pos))
             .map_err(|e| format!("swal seek failed: {e}"))?;
         Ok(wal)
+    }
+
+    #[inline]
+    fn file_ref(&self) -> Result<&File, String> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| "swal file handle unavailable".to_string())
+    }
+
+    #[inline]
+    fn file_mut(&mut self) -> Result<&mut File, String> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| "swal file handle unavailable".to_string())
     }
 
     fn write_header(&mut self, epoch: u64) -> Result<(), String> {
@@ -250,17 +293,14 @@ impl PayloadWal {
         hdr[4..6].copy_from_slice(&WAL_VERSION.to_le_bytes());
         hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
         hdr[8..16].copy_from_slice(&epoch.to_le_bytes());
-        self.file
-            .set_len(0)
+        let f = self.file_mut()?;
+        f.set_len(0)
             .map_err(|e| format!("swal set_len(0) failed: {e}"))?;
-        self.file
-            .seek(SeekFrom::Start(0))
+        f.seek(SeekFrom::Start(0))
             .map_err(|e| format!("swal seek(0) failed: {e}"))?;
-        self.file
-            .write_all(&hdr)
+        f.write_all(&hdr)
             .map_err(|e| format!("swal write header failed: {e}"))?;
-        self.file
-            .sync_data()
+        f.sync_data()
             .map_err(|e| format!("swal sync header failed: {e}"))?;
         self.epoch = epoch;
         self.write_pos = WAL_HEADER_LEN;
@@ -280,7 +320,8 @@ impl PayloadWal {
         match op {
             OP_PUT | OP_JOURNAL_WRITE => {
                 if let Some(prev) = self.index.insert(key, loc)
-                    && let Ok(prev_rec) = read_record_at_file(&self.file, prev)
+                    && let Some(ref f) = self.file
+                    && let Ok(prev_rec) = read_record_at_file(f, prev)
                     && (prev_rec.namespace != ns || prev_rec.fact_id != fid)
                 {
                     self.collisions.entry(key).or_default().push(prev);
@@ -299,7 +340,8 @@ impl PayloadWal {
             }
             OP_DELETE => {
                 if let Some(prev) = self.index.get(&key).copied()
-                    && let Ok(prev_rec) = read_record_at_file(&self.file, prev)
+                    && let Some(ref f) = self.file
+                    && let Ok(prev_rec) = read_record_at_file(f, prev)
                     && prev_rec.namespace == ns
                     && prev_rec.fact_id == fid
                 {
@@ -307,11 +349,13 @@ impl PayloadWal {
                 }
                 self.tags_index.remove(&key);
                 if let Some(mut chain) = self.collisions.remove(&key) {
-                    chain.retain(|&c| {
-                        read_record_at_file(&self.file, c)
-                            .map(|r| r.namespace != ns || r.fact_id != fid)
-                            .unwrap_or(false)
-                    });
+                    if let Some(ref f) = self.file {
+                        chain.retain(|&c| {
+                            read_record_at_file(f, c)
+                                .map(|r| r.namespace != ns || r.fact_id != fid)
+                                .unwrap_or(false)
+                        });
+                    }
                     if !chain.is_empty() {
                         self.collisions.insert(key, chain);
                     }
@@ -428,15 +472,13 @@ impl PayloadWal {
     fn append_frame(&mut self, frame: &[u8], sync: bool) -> Result<WalLoc, String> {
         let offset = self.write_pos;
         let total_len = frame.len() as u32;
-        self.file
-            .seek(SeekFrom::Start(offset))
+        let f = self.file_mut()?;
+        f.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("swal seek append failed: {e}"))?;
-        self.file
-            .write_all(frame)
+        f.write_all(frame)
             .map_err(|e| format!("swal write failed: {e}"))?;
         if sync {
-            self.file
-                .sync_data()
+            f.sync_data()
                 .map_err(|e| format!("swal sync failed: {e}"))?;
         }
         self.write_pos = offset + u64::from(total_len);
@@ -454,12 +496,15 @@ impl PayloadWal {
         let Some(locs) = self.ns_journal.get(namespace) else {
             return Vec::new();
         };
+        let Some(ref f) = self.file else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for &(step, loc) in locs {
             if step <= after_step && step != 0 {
                 continue;
             }
-            if let Ok(op) = read_journal_op_at_file(&self.file, loc) {
+            if let Ok(op) = read_journal_op_at_file(f, loc) {
                 out.push(op);
             }
         }
@@ -493,11 +538,12 @@ impl PayloadWal {
         self.get_record(namespace, fact_id).map(|r| r.payload)
     }
 
-    /// O(1) full record fetch via `FileExt::read_at` (`pread`).
+    /// O(1) full record fetch via cross-platform positional read (`pread` / `seek_read`).
     pub fn get_record(&self, namespace: &str, fact_id: &str) -> Option<WalRecord> {
+        let f = self.file.as_ref()?;
         let key = (fnv1a_64(namespace.as_bytes()), fnv1a_64(fact_id.as_bytes()));
         if let Some(&loc) = self.index.get(&key)
-            && let Ok(rec) = read_record_at_file(&self.file, loc)
+            && let Ok(rec) = read_record_at_file(f, loc)
             && rec.namespace == namespace
             && rec.fact_id == fact_id
         {
@@ -505,7 +551,7 @@ impl PayloadWal {
         }
         if let Some(chain) = self.collisions.get(&key) {
             for &loc in chain.iter().rev() {
-                if let Ok(rec) = read_record_at_file(&self.file, loc)
+                if let Ok(rec) = read_record_at_file(f, loc)
                     && rec.namespace == namespace
                     && rec.fact_id == fact_id
                 {
@@ -517,7 +563,7 @@ impl PayloadWal {
     }
 
     pub fn sync(&self) -> Result<(), String> {
-        self.file
+        self.file_ref()?
             .sync_data()
             .map_err(|e| format!("swal sync_data failed: {e}"))
     }
@@ -558,9 +604,10 @@ impl PayloadWal {
         let mut written = 0u64;
 
         let mut raw_buf = Vec::new();
+        let src_file = self.file_ref()?;
         for (&key, &loc) in &self.index {
             raw_buf.resize(loc.total_len as usize, 0u8);
-            if self.file.read_exact_at(&mut raw_buf, loc.offset).is_ok() {
+            if read_exact_at(src_file, &mut raw_buf, loc.offset).is_ok() {
                 tmp_file
                     .write_all(&raw_buf)
                     .map_err(|e| format!("swal compact write rec failed: {e}"))?;
@@ -577,7 +624,7 @@ impl PayloadWal {
         for (&key, chain) in &self.collisions {
             for &loc in chain {
                 raw_buf.resize(loc.total_len as usize, 0u8);
-                if self.file.read_exact_at(&mut raw_buf, loc.offset).is_ok() {
+                if read_exact_at(src_file, &mut raw_buf, loc.offset).is_ok() {
                     tmp_file
                         .write_all(&raw_buf)
                         .map_err(|e| format!("swal compact write coll rec failed: {e}"))?;
@@ -607,7 +654,7 @@ impl PayloadWal {
                     kept.push((step, mapped));
                 } else if copied_journal_offsets.insert(old_loc.offset) {
                     raw_buf.resize(old_loc.total_len as usize, 0u8);
-                    if self.file.read_exact_at(&mut raw_buf, old_loc.offset).is_ok() {
+                    if read_exact_at(src_file, &mut raw_buf, old_loc.offset).is_ok() {
                         tmp_file
                             .write_all(&raw_buf)
                             .map_err(|e| format!("swal compact write journal rec failed: {e}"))?;
@@ -632,14 +679,29 @@ impl PayloadWal {
             .map_err(|e| format!("swal compact sync_all failed: {e}"))?;
         drop(tmp_file);
 
-        fs::rename(&tmp_path, &self.path).map_err(|e| format!("swal compact rename failed: {e}"))?;
+        // On Windows, release open handle to target file before replacing it on disk.
+        #[cfg(windows)]
+        {
+            self.file.take();
+            if self.path.exists() {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            #[cfg(windows)]
+            {
+                self.file = OpenOptions::new().read(true).write(true).open(&self.path).ok();
+            }
+            return Err(format!("swal compact rename failed: {e}"));
+        }
 
         let reopened = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.path)
             .map_err(|e| format!("swal compact reopen failed: {e}"))?;
-        self.file = reopened;
+        self.file = Some(reopened);
         self.write_pos = new_pos;
         self.epoch = new_epoch;
         self.total_records = written;
@@ -911,7 +973,7 @@ fn read_verified_frame(file: &File, loc: WalLoc) -> Result<Vec<u8>, String> {
         return Err("wal record too short".into());
     }
     let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, loc.offset)
+    read_exact_at(file, &mut buf, loc.offset)
         .map_err(|e| format!("swal pread failed: {e}"))?;
     let expected_crc = u32::from_le_bytes([
         buf[len - 4],

@@ -125,6 +125,18 @@ impl Projector {
         out
     }
 
+    /// Center a raw `raw_dim` embedding by subtracting `mu_key` and L2-normalizing
+    /// (used when `d_k == raw_dim`, e.g. full-dim `384` without re-training projection weights).
+    pub fn center_raw_key(&self, raw: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.raw_dim];
+        let n = raw.len().min(self.raw_dim);
+        for i in 0..n {
+            out[i] = raw[i] - self.mu_key[i];
+        }
+        l2_normalize_inplace(&mut out);
+        out
+    }
+
     /// Project raw `raw_dim` embedding -> L2-normalized `d_k` retrieval key: `norm((raw - mu_key) @ W_key)`.
     pub fn project_key(&self, raw: &[f32]) -> Vec<f32> {
         if raw.len() != self.raw_dim {

@@ -80,7 +80,7 @@ struct GhostSlot {
     consumed: bool,
     was_dead_lock: bool,
     fact_id_hash: u64,
-    key_u8: [u8; 32],
+    key_u8: [u8; 128],
     feat_q: [i8; 80],
     feat_scale: f32,
     lam: f32,
@@ -94,7 +94,7 @@ impl Default for GhostSlot {
             consumed: false,
             was_dead_lock: false,
             fact_id_hash: 0,
-            key_u8: [0u8; 32],
+            key_u8: [0u8; 128],
             feat_q: [0i8; 80],
             feat_scale: 1.0,
             lam: 0.0,
@@ -303,13 +303,13 @@ impl OnlineSteState {
             consumed: false,
             was_dead_lock,
             fact_id_hash: fid_hash,
-            key_u8: [0u8; 32],
+            key_u8: [0u8; 128],
             feat_q,
             feat_scale,
             lam,
             src: src as u8,
         };
-        let n = key_u8.len().min(32);
+        let n = key_u8.len().min(128);
         slot.key_u8[..n].copy_from_slice(&key_u8[..n]);
         self.ghosts[self.head] = slot;
         self.head = (self.head + 1) % cap;
@@ -337,7 +337,7 @@ impl OnlineSteState {
                 break;
             }
         }
-        if matched_idx.is_none() && !key_vec.is_empty() && ptr_key_bytes <= 32 {
+        if matched_idx.is_none() && !key_vec.is_empty() && ptr_key_bytes <= 128 {
             let qr = QueryRepr::prepare(key_vec, codec);
             let mut best_sc = 0.96f32;
             for (i, g) in self.ghosts.iter().enumerate() {
@@ -384,7 +384,7 @@ impl OnlineSteState {
     ) {
         let mut fired_ghost = false;
         // Signal 1: Query-Time Ghost Hit
-        if !query_vec.is_empty() && ptr_key_bytes <= 32 {
+        if !query_vec.is_empty() && ptr_key_bytes <= 128 {
             let qr = QueryRepr::prepare(query_vec, codec);
             let mut best_idx: Option<usize> = None;
             let mut best_sc = self.cfg.ghost_sim_thresh;

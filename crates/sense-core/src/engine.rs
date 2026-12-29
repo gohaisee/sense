@@ -158,6 +158,8 @@ pub struct QueryHit {
     pub fact_id: String,
     pub mode: SlotMode,
     pub score: f32,
+    pub dense_score: f32,
+    pub lexical_score: f32,
     pub lam: f32,
     pub source_type: SourceType,
     pub payload: Option<String>,
@@ -479,6 +481,9 @@ pub struct SenseCoreEngine {
     // Reusable zero-allocation scratch buffers for hot-path query()!
     scratch_l1: Vec<(usize, f32)>,
     scratch_l2: Vec<(usize, f32)>,
+    // Per-write eviction/downgrade transparency (not serialized in SSNP).
+    last_evicted_fact_ids: Vec<String>,
+    last_downgraded_fact_ids: Vec<String>,
 }
 
 const OVERHEAD_BYTES: usize = 8; // aging scalar L
@@ -529,7 +534,19 @@ impl SenseCoreEngine {
             total_queries: 0,
             scratch_l1: Vec::with_capacity(16),
             scratch_l2: Vec::with_capacity(16),
+            last_evicted_fact_ids: Vec::new(),
+            last_downgraded_fact_ids: Vec::new(),
         }
+    }
+
+    /// Fact IDs evicted from resident L1/L2 slots during the most recent `write()` call.
+    pub fn last_evicted_fact_ids(&self) -> &[String] {
+        &self.last_evicted_fact_ids
+    }
+
+    /// Fact IDs downgraded from L1 `LOCK` to L2 `PTR` during the most recent `write()` call.
+    pub fn last_downgraded_fact_ids(&self) -> &[String] {
+        &self.last_downgraded_fact_ids
     }
 
     pub fn set_controller(&mut self, ctrl: TernaryController) {
@@ -583,6 +600,8 @@ impl SenseCoreEngine {
         self.total_writes = 0;
         self.total_evicts = 0;
         self.total_queries = 0;
+        self.last_evicted_fact_ids.clear();
+        self.last_downgraded_fact_ids.clear();
         if let (Some(online), Some(ctrl)) = (self.online.as_mut(), self.controller.as_mut()) {
             online.reset_episode(ctrl);
         }
@@ -1052,11 +1071,19 @@ impl SenseCoreEngine {
             };
 
             if can_downgrade {
+                let downgraded_fid = self.locks.fact_ids[victim.idx].clone();
                 let l_new = self.aging_l;
                 self.downgrade_lock_to_ptr(victim.idx, l_new);
+                self.last_downgraded_fact_ids.push(downgraded_fid);
             } else {
+                let evicted_fid = match victim.mode {
+                    SlotMode::Lock => self.locks.fact_ids[victim.idx].clone(),
+                    SlotMode::Ptr => self.ptrs.fact_ids[victim.idx].clone(),
+                };
                 self.record_eviction_for_online(victim);
                 self.delete_slot(victim);
+                self.total_evicts += 1;
+                self.last_evicted_fact_ids.push(evicted_fid);
             }
         }
         self.used_bytes + need <= self.config.budget_bytes
@@ -1078,6 +1105,8 @@ impl SenseCoreEngine {
     ) -> (WriteDecision, f32) {
         self.total_writes += 1;
         self.cur_step = step;
+        self.last_evicted_fact_ids.clear();
+        self.last_downgraded_fact_ids.clear();
 
         let lam = if lam.is_nan() {
             f32::INFINITY
@@ -1398,6 +1427,9 @@ impl SenseCoreEngine {
         // cross-lingual semantic queries from single-word accidental overlaps.
         let max_bm25 = self.scratch_lex.first().map(|x| x.1).unwrap_or(0.0).max(1e-6);
         let max_exact = self.scratch_lex.iter().map(|x| x.2).fold(0.0f32, f32::max);
+        let n_docs = self.lexical.doc_count().max(2) as f32;
+        let max_single_idf = ((n_docs - 0.5) / 1.5 + 1.0).ln().max(1.0);
+        let prose_thresh = (2.2 * max_single_idf).clamp(4.5, 10.0);
         let mut exact_rank = 0usize;
 
         for (rank, &(doc_id, bm25, exact_bm25)) in self.scratch_lex.iter().enumerate() {
@@ -1418,8 +1450,8 @@ impl SenseCoreEngine {
                     let br = (bm25 / max_bm25).clamp(0.0, 1.0);
                     lex_rrf += (lex_weight * 0.2 * br * br) / (rrf_k + (rank as f32) + 1.0);
                 }
-            } else if bm25 >= 10.0 {
-                // Pure prose query (no rare exact identifiers): conservative boost only for very strong multi-term IDF hits
+            } else if bm25 >= prose_thresh {
+                // Pure prose query (no rare exact identifiers): doc-count-adaptive multi-term IDF boost
                 let br = (bm25 / max_bm25).clamp(0.0, 1.0);
                 lex_rrf += (lex_weight * 0.25 * br * br) / (rrf_k + (rank as f32) + 1.0);
             }
@@ -1438,6 +1470,9 @@ impl SenseCoreEngine {
         let mut planned_ref = 0.0f32;
         let mut touch_locks: [usize; 32] = [0; 32];
         let mut n_touch_locks = 0usize;
+        let mut lazy_qr: Option<QueryRepr> = None;
+        let d_k = self.config.d_k;
+        let kb = self.ptr_key_bytes;
 
         for &(sr, rrf_sc, d_sc, l_sc) in &fused {
             if out.len() >= k {
@@ -1447,10 +1482,23 @@ impl SenseCoreEngine {
             match sr.mode {
                 SlotMode::Lock => {
                     if let Some(fid) = self.locks.fact_ids.get(sr.idx) {
+                        let actual_dense = if d_sc != 0.0 {
+                            d_sc
+                        } else if query_vec.len() == d_k {
+                            let qr = lazy_qr.get_or_insert_with(|| QueryRepr::prepare(query_vec, self.config.codec));
+                            qr.score_lock_key(
+                                &self.locks.keys_i8[sr.idx * d_k..(sr.idx + 1) * d_k],
+                                self.locks.norms_i8[sr.idx],
+                            )
+                        } else {
+                            0.0
+                        };
                         out.push(QueryHit {
                             fact_id: fid.clone(),
                             mode: SlotMode::Lock,
                             score: unified_sc,
+                            dense_score: actual_dense,
+                            lexical_score: l_sc,
                             lam: 0.0,
                             source_type: self.locks.srcs[sr.idx],
                             payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1476,11 +1524,21 @@ impl SenseCoreEngine {
                         let pass_gate = (planned_ref + slot_lam <= self.config.max_refetch_budget)
                             && (d_sc >= self.config.sim_thresh + 0.12 * slot_lam || l_sc >= 4.0);
                         if pass_gate {
+                            let actual_dense = if d_sc != 0.0 {
+                                d_sc
+                            } else if query_vec.len() == d_k {
+                                let qr = lazy_qr.get_or_insert_with(|| QueryRepr::prepare(query_vec, self.config.codec));
+                                qr.score_ptr_key(&self.ptrs.keys_u8[sr.idx * kb..(sr.idx + 1) * kb])
+                            } else {
+                                0.0
+                            };
                             planned_ref += slot_lam;
                             out.push(QueryHit {
                                 fact_id: fid.clone(),
                                 mode: SlotMode::Ptr,
                                 score: unified_sc,
+                                dense_score: actual_dense,
+                                lexical_score: l_sc,
                                 lam: slot_lam,
                                 source_type: self.ptrs.srcs[sr.idx],
                                 payload: None,
@@ -1567,6 +1625,8 @@ impl SenseCoreEngine {
                         fact_id: self.locks.fact_ids[sr.idx].clone(),
                         mode: SlotMode::Lock,
                         score: sc,
+                        dense_score: sc,
+                        lexical_score: 0.0,
                         lam: 0.0,
                         source_type: self.locks.srcs[sr.idx],
                         payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1586,6 +1646,8 @@ impl SenseCoreEngine {
                         fact_id: self.ptrs.fact_ids[sr.idx].clone(),
                         mode: SlotMode::Ptr,
                         score: sc,
+                        dense_score: sc,
+                        lexical_score: 0.0,
                         lam: if lam.is_finite() { lam } else { 0.0 },
                         source_type: self.ptrs.srcs[sr.idx],
                         payload: None,
@@ -1653,6 +1715,9 @@ impl SenseCoreEngine {
         // Never allow a pure 2-hop bridge to displace the 1-hop Rank #1 winner!
         let cap_score = top1_score * 0.85;
         let mut extras: Vec<QueryHit> = Vec::with_capacity(self.scratch_graph.len());
+        let mut lazy_qr: Option<QueryRepr> = None;
+        let d_k = self.config.d_k;
+        let kb = self.ptr_key_bytes;
 
         for i in 0..self.scratch_graph.len() {
             let (nb_doc, h_sc) = self.scratch_graph[i];
@@ -1675,10 +1740,21 @@ impl SenseCoreEngine {
                     if self.locks.valid_to[sr.idx] != 0 {
                         continue;
                     }
+                    let d_sc = if query_vec.len() == d_k {
+                        let qr = lazy_qr.get_or_insert_with(|| QueryRepr::prepare(query_vec, self.config.codec));
+                        qr.score_lock_key(
+                            &self.locks.keys_i8[sr.idx * d_k..(sr.idx + 1) * d_k],
+                            self.locks.norms_i8[sr.idx],
+                        )
+                    } else {
+                        0.0
+                    };
                     extras.push(QueryHit {
                         fact_id: fid.clone(),
                         mode: SlotMode::Lock,
                         score: bridge_score,
+                        dense_score: d_sc,
+                        lexical_score: 0.0,
                         lam: 0.0,
                         source_type: self.locks.srcs[sr.idx],
                         payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1695,10 +1771,18 @@ impl SenseCoreEngine {
                     let lam = self.ptrs.lams[sr.idx];
                     let slot_lam = if lam.is_finite() { lam } else { 1e9 };
                     if slot_lam <= self.config.max_refetch_budget {
+                        let d_sc = if query_vec.len() == d_k {
+                            let qr = lazy_qr.get_or_insert_with(|| QueryRepr::prepare(query_vec, self.config.codec));
+                            qr.score_ptr_key(&self.ptrs.keys_u8[sr.idx * kb..(sr.idx + 1) * kb])
+                        } else {
+                            0.0
+                        };
                         extras.push(QueryHit {
                             fact_id: fid.clone(),
                             mode: SlotMode::Ptr,
                             score: bridge_score,
+                            dense_score: d_sc,
+                            lexical_score: 0.0,
                             lam: slot_lam,
                             source_type: self.ptrs.srcs[sr.idx],
                             payload: None,
@@ -1863,6 +1947,8 @@ impl SenseCoreEngine {
                 fact_id: self.locks.fact_ids[idx].clone(),
                 mode: SlotMode::Lock,
                 score: sc,
+                dense_score: sc,
+                lexical_score: 0.0,
                 lam: 0.0,
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -1888,6 +1974,8 @@ impl SenseCoreEngine {
                     fact_id: self.ptrs.fact_ids[idx].clone(),
                     mode: SlotMode::Ptr,
                     score: sc,
+                    dense_score: sc,
+                    lexical_score: 0.0,
                     lam: slot_lam,
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
@@ -1935,6 +2023,8 @@ impl SenseCoreEngine {
                 fact_id: self.locks.fact_ids[idx].clone(),
                 mode: SlotMode::Lock,
                 score: self.locks.p_reuses[idx],
+                dense_score: self.locks.p_reuses[idx],
+                lexical_score: 0.0,
                 lam: self.locks.lams[idx],
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -1984,6 +2074,8 @@ impl SenseCoreEngine {
                 fact_id: self.locks.fact_ids[idx].clone(),
                 mode: SlotMode::Lock,
                 score: sc,
+                dense_score: sc,
+                lexical_score: 0.0,
                 lam: 0.0,
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -2005,6 +2097,8 @@ impl SenseCoreEngine {
                     fact_id: self.ptrs.fact_ids[idx].clone(),
                     mode: SlotMode::Ptr,
                     score: sc,
+                    dense_score: sc,
+                    lexical_score: 0.0,
                     lam: slot_lam,
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
@@ -2383,6 +2477,8 @@ impl SenseCoreEngine {
         self.total_writes = total_writes;
         self.total_evicts = total_evicts;
         self.total_queries = total_queries;
+        self.last_evicted_fact_ids.clear();
+        self.last_downgraded_fact_ids.clear();
         Ok(())
     }
 }

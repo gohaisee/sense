@@ -1,0 +1,494 @@
+//! Regression tests for SENSE v1.1.1 (Blocks 1-4).
+
+#![deny(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sense_core::codec::Codec;
+use sense_core::controller::TernaryController;
+use sense_core::engine::{
+    AdaptivePressureConfig, SenseConfig, SenseCoreEngine, SourceType, WriteDecision,
+};
+use sense_core::lexical::tokenize_to_hashes;
+use sense_core::online::OnlineConfig;
+use sense_core::sproj::Projector;
+use sense_core::storage::{TenantManager, TenantManagerConfig};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("sense_v111_{tag}_{nanos}"))
+}
+
+fn unit_vec(d_k: usize, seed: usize) -> Vec<f32> {
+    let mut v: Vec<f32> = (0..d_k)
+        .map(|i| (((i + 1) as f32) * 0.21 + (seed as f32) * 1.13).sin())
+        .collect();
+    let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+    for x in &mut v {
+        *x /= n;
+    }
+    v
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+#[test]
+fn test_block1_total_evicts_and_evicted_fact_ids_80_writes_4kb() {
+    let dir = tmp_dir("evicts_80");
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 4096,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, None).unwrap();
+
+    for i in 0..80usize {
+        let fid = format!("irrev_{i:02}");
+        let v = unit_vec(128, i + 1);
+        let out = mgr
+            .write(
+                Some("b1"),
+                fid.clone(),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &v,
+                None,
+                None,
+                format!("Irreversible rule number {i} token=RULE_{i:04}"),
+                "test://b1".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.decision, WriteDecision::Lock);
+        if i < 21 {
+            assert!(
+                out.evicted_fact_ids.is_empty(),
+                "write {i} should not evict yet, got {:?}",
+                out.evicted_fact_ids
+            );
+        } else {
+            let expected_victim = format!("irrev_{:02}", i - 21);
+            assert_eq!(
+                out.evicted_fact_ids,
+                vec![expected_victim],
+                "write {i} must report exact evicted fact_id"
+            );
+        }
+    }
+
+    let (st, _meta) = mgr.namespace_stats("b1").unwrap();
+    assert_eq!(st.lock_count, 21);
+    assert_eq!(st.used_bytes, 4040);
+    assert_eq!(st.total_evicts, 59);
+
+    // Also verify downgraded_fact_ids when Cheap LOCK slots downgrade to PTR under pressure.
+    let mut saw_downgrade = false;
+    for i in 0..30usize {
+        let out = mgr
+            .write(
+                Some("b1_dg"),
+                format!("cheap_{i:02}"),
+                SourceType::Cheap,
+                0.08,
+                &unit_vec(128, 200 + i),
+                None,
+                None,
+                format!("Recoverable file content {i}"),
+                format!("file://f_{i}.rs"),
+                false,
+                None,
+            )
+            .unwrap();
+        if !out.downgraded_fact_ids.is_empty() {
+            saw_downgrade = true;
+            assert!(out.downgraded_fact_ids[0].starts_with("cheap_"));
+        }
+    }
+    assert!(saw_downgrade, "expected at least one LOCK->PTR downgrade under 4KB budget");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_block2_honest_dense_score_and_min_score_abstain() {
+    let dir = tmp_dir("min_score");
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 16384,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, None).unwrap();
+
+    let mut e0 = vec![0.0f32; 128];
+    e0[0] = 1.0;
+    let mut e1 = vec![0.0f32; 128];
+    e1[1] = 1.0;
+
+    mgr.write(
+        Some("b2"),
+        "fact_exact".into(),
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &e0,
+        None,
+        None,
+        "Database error ERR_9942 triggers automatic failover to replica.".into(),
+        "test://b2".into(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Weakly correlated query vector: cosine ~ 0.24 (above default 0.18, below 0.42).
+    let mut weak_q = vec![0.0f32; 128];
+    weak_q[0] = 0.24;
+    weak_q[1] = (1.0f32 - 0.24 * 0.24).sqrt();
+
+    let (hits_unfiltered, _) = mgr
+        .query_one(
+            "b2",
+            &weak_q,
+            "completely unrelated weather question",
+            5,
+            true,
+            None,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(hits_unfiltered.len(), 1);
+    assert!(
+        hits_unfiltered[0].dense_score > 0.18 && hits_unfiltered[0].dense_score < 0.35,
+        "expected honest dense_score ~0.24, got {} (unified score={})",
+        hits_unfiltered[0].dense_score,
+        hits_unfiltered[0].score
+    );
+
+    let (hits_abstain, _) = mgr
+        .query_one(
+            "b2",
+            &weak_q,
+            "completely unrelated weather question",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.42),
+        )
+        .unwrap();
+    assert!(
+        hits_abstain.is_empty(),
+        "expected ABSTAIN with min_score=0.42, got {:?}",
+        hits_abstain
+    );
+
+    let (hits_relevant, _) = mgr
+        .query_one(
+            "b2",
+            &e0,
+            "replica failover question",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.42),
+        )
+        .unwrap();
+    assert_eq!(hits_relevant.len(), 1);
+    assert!(hits_relevant[0].dense_score >= 0.95);
+
+    for i in 0..8usize {
+        let mut ei = vec![0.0f32; 128];
+        ei[i + 2] = 1.0;
+        mgr.write(
+            Some("b2"),
+            format!("filler_{i}"),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &ei,
+            None,
+            None,
+            format!("Routine telemetry checkpoint number {i} completed normally."),
+            "test://b2".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let (hits_exact, _) = mgr
+        .query_one("b2", &e1, "ERR_9942", 5, true, None, false, true, Some(0.42))
+        .unwrap();
+    assert!(
+        hits_exact.iter().any(|h| h.fact_id == "fact_exact" && h.lexical_score >= 4.0),
+        "exact ID query must survive min_score=0.42, got {:?}",
+        hits_exact
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_block3_center_raw_key_384_and_online_ghost_hit_384() {
+    let raw_dim = 384usize;
+    let mut mu_key = vec![0.0f32; raw_dim];
+    mu_key[0] = 0.90;
+    let proj = Projector {
+        raw_dim,
+        d_k: 128,
+        ctrl_dim: 64,
+        mu_key: mu_key.clone(),
+        w_key: vec![0.0f32; raw_dim * 128],
+        w_ctrl: vec![0.0f32; raw_dim * 64],
+        mu_ctrl: vec![0.0f32; 64],
+    };
+
+    let mut raw_a = mu_key.clone();
+    raw_a[1] = 0.435;
+    let mut raw_b = mu_key.clone();
+    raw_b[2] = 0.435;
+
+    let na = dot(&raw_a, &raw_a).sqrt();
+    let nb = dot(&raw_b, &raw_b).sqrt();
+    for x in &mut raw_a {
+        *x /= na;
+    }
+    for x in &mut raw_b {
+        *x /= nb;
+    }
+    assert!(
+        dot(&raw_a, &raw_b) > 0.75,
+        "raw uncentered E5-like vectors must have inflated cosine"
+    );
+
+    let ca = proj.center_raw_key(&raw_a);
+    let cb = proj.center_raw_key(&raw_b);
+    assert_eq!(ca.len(), 384);
+    assert_eq!(cb.len(), 384);
+    assert!((dot(&ca, &ca) - 1.0).abs() < 1e-4);
+    assert!(
+        dot(&ca, &cb).abs() < 0.05,
+        "centered vectors must be nearly orthogonal, got cos={}",
+        dot(&ca, &cb)
+    );
+
+    // Online STE Ghost buffer must work at d_k = 384 (ptr_key_bytes = 96 <= 128).
+    let mut eng = SenseCoreEngine::new(
+        SenseConfig {
+            budget_bytes: 8192,
+            d_k: 384,
+            codec: Codec::Ternary158Bit,
+            sim_thresh: 0.18,
+            lock_thresh: 0.18,
+            max_refetch_budget: 0.55,
+            top_k: 5,
+            irrev_weight: 3.0,
+            gate: AdaptivePressureConfig {
+                tau_irrev_full: 0.99,
+                tau_rec_full: 0.99,
+                tau_noise_floor: 0.99,
+                ..AdaptivePressureConfig::default()
+            },
+        },
+        Some(TernaryController::new_byo_prior()),
+    );
+    eng.configure_online(OnlineConfig {
+        enabled: true,
+        ..OnlineConfig::default()
+    });
+    assert_eq!(eng.ptr_key_bytes, 96);
+
+    let k384 = unit_vec(384, 7);
+    let ctrl_feat = vec![0.0f32; 76];
+    let (dec, _) = eng.write(
+        "ghost_384".into(),
+        1,
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &k384,
+        &ctrl_feat,
+        "Important 384d invariant".into(),
+        "test://384".into(),
+    );
+    assert_eq!(dec, WriteDecision::Evict);
+    assert_eq!(eng.online_stats().ghost_occupied, 1);
+
+    let _ = eng.query(&k384, 2, Some(5));
+    assert!(
+        eng.online_stats().ghost_query_hits >= 1,
+        "expected ghost_query_hits >= 1 at d_k=384, got {:?}",
+        eng.online_stats()
+    );
+
+    let k384_b = unit_vec(384, 19);
+    let (dec2, _) = eng.write(
+        "ghost_384_b1".into(),
+        3,
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &k384_b,
+        &ctrl_feat,
+        "Second 384d invariant".into(),
+        "test://384".into(),
+    );
+    assert_eq!(dec2, WriteDecision::Evict);
+    let _ = eng.write(
+        "ghost_384_b2".into(),
+        4,
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &k384_b,
+        &ctrl_feat,
+        "Second 384d invariant repeated".into(),
+        "test://384".into(),
+    );
+    assert!(
+        eng.online_stats().ghost_write_hits >= 1,
+        "expected ghost_write_hits >= 1 at d_k=384 by vector match, got {:?}",
+        eng.online_stats()
+    );
+}
+
+#[test]
+fn test_block4_russian_stopwords_char_len_and_adaptive_prose_bm25() {
+    let mut toks = Vec::new();
+    tokenize_to_hashes(
+        "в и с к у о а на по не ни из за от до но же ли бы да то во со об ко",
+        &mut toks,
+        64,
+    );
+    assert!(
+        toks.is_empty(),
+        "1-2 char Russian function words must not enter lexical index, got {:?}",
+        toks
+    );
+
+    tokenize_to_hashes("в таблице транзакций BE-512 и кворум", &mut toks, 64);
+    assert!(toks.len() >= 4, "content words and exact IDs must be indexed");
+
+    let mut eng = SenseCoreEngine::new(
+        SenseConfig {
+            budget_bytes: 32768,
+            d_k: 128,
+            codec: Codec::Ternary158Bit,
+            sim_thresh: 0.18,
+            lock_thresh: 0.18,
+            max_refetch_budget: 0.55,
+            top_k: 5,
+            irrev_weight: 3.0,
+            gate: AdaptivePressureConfig::default(),
+        },
+        None,
+    );
+
+    let russian_facts = [
+        "Сервер авторизации использует короткие токены доступа.",
+        "Очередь сообщений настроена с политикой повторной доставки.",
+        "Резервное копирование базы выполняется каждую ночь.",
+        "Кэш профилей инвалидируется через брокер событий.",
+        "Мониторинг собирает метрики задержки каждые десять секунд.",
+        "Балансировщик распределяет трафик между тремя зонами.",
+        "Политика хранения логов ограничивает архив тридцатью днями.",
+        "Шлюз отклоняет запросы без заголовка идемпотентности.",
+        "Планировщик запускает переиндексацию каталога по воскресеньям.",
+        "Миграции схемы применяются строго в транзакции.",
+        "Реплика чтения обслуживает аналитические выборки.",
+        "Сжатие снимков уменьшает объем диска вчетверо.",
+        "Лимит соединений пула равен шестидесяти четырем.",
+        "Таймаут внешнего платежного шлюза составляет пять секунд.",
+        "Контроллер бюджета сохраняет необратимые инварианты.",
+        "Проверка контрольной суммы защищает журнал от битых байтов.",
+        "Канареечный релиз получает пять процентов входящего трафика.",
+        "Калибровка гироскопа квадрокоптера выполняется магнитометром на стартовой площадке.",
+        "Уведомления о сбоях отправляются дежурному инженеру.",
+        "Бинарный протокол сериализует заголовки в фиксированный буфер.",
+        "Фоновый воркер очищает просроченные сессии раз в час.",
+        "Сегментация тенантов изолирует данные разных команд.",
+        "Фильтр спама отбрасывает повторяющиеся системные предупреждения.",
+        "Реестр сервисов хранит актуальные версии контрактов.",
+        "Тестовый стенд разворачивается автоматически на каждый коммит.",
+    ];
+
+    let mut q_vec = vec![0.0f32; 128];
+    q_vec[0] = 1.0;
+
+    for (i, text) in russian_facts.iter().enumerate() {
+        let mut v = vec![0.0f32; 128];
+        if i == 0 {
+            v[0] = 0.42;
+            v[1] = (1.0f32 - 0.42 * 0.42).sqrt();
+        } else if i == 17 {
+            v[0] = 0.38;
+            v[2] = (1.0f32 - 0.38 * 0.38).sqrt();
+        } else {
+            v[3 + (i % 120)] = 1.0;
+        }
+        eng.write(
+            format!("ru_{i:02}"),
+            (i + 1) as u64,
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &v,
+            &[],
+            (*text).to_string(),
+            "test://ru".into(),
+        );
+    }
+
+    // 3 exact rare Russian words on 25 docs -> BM25 ~ 8.0 (< old fixed 10.0, >= adaptive prose_thresh ~ 6.27).
+    let hits = eng.query_hybrid(
+        &q_vec,
+        "гироскопа квадрокоптера магнитометром",
+        30,
+        Some(5),
+        10.0,
+        0.8,
+    );
+    assert!(!hits.is_empty());
+    let target = hits.iter().find(|h| h.fact_id == "ru_17").unwrap();
+    assert!(
+        target.lexical_score >= 6.0 && target.lexical_score < 10.0,
+        "expected adaptive prose BM25 in [6.0, 10.0) on 25 Russian facts, got {}",
+        target.lexical_score
+    );
+    assert_eq!(
+        hits[0].fact_id,
+        "ru_17",
+        "exact rare Russian prose terms should promote ru_17 to rank #1, got {:?}",
+        hits.iter()
+            .map(|h| (&h.fact_id, h.score, h.dense_score, h.lexical_score))
+            .collect::<Vec<_>>()
+    );
+
+    // Cross-lingual protection: strong dense match must not be hijacked by stopword/1-word noise.
+    let mut xling_q = vec![0.0f32; 128];
+    xling_q[4] = 1.0; // exact dense match for ru_01
+    let xhits = eng.query_hybrid(
+        &xling_q,
+        "message queue retry delivery policy на стартовой",
+        31,
+        Some(3),
+        10.0,
+        0.8,
+    );
+    assert_eq!(xhits[0].fact_id, "ru_01");
+}
