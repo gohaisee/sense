@@ -1216,3 +1216,491 @@ fn test_v114_two_hop_existing_low_dense_hit_survives_min_score() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v115_fix1_rejected_update_and_supersede_preserve_old_fact() {
+    let dir = tmp_dir("v115_fix1_preserve");
+    // Low-scoring controller: rejects Cheap updates when budget is full (pressure > 0).
+    let mut low_ctrl = TernaryController::new_byo_prior();
+    low_ctrl.b2 = -6.0; // p_reuse < 0.01 < tau_rec_full (0.35) and < tau_noise_floor (0.20)
+
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 4096,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, Some(low_ctrl.clone())).unwrap();
+
+    // Fill 4096 B budget with 21 Irreversible LOCK slots (4040 / 4096 B occupied).
+    // First fill with controller=None via direct engine or via free-budget writes:
+    // Note: on full budget, explicit Irreversible with low_ctrl would also fail pressure gate;
+    // so create base state with 21 Irreversible facts, then reopen with low_ctrl.
+    drop(mgr);
+    {
+        let mgr_init = TenantManager::open(
+            TenantManagerConfig {
+                state_dir: dir.clone(),
+                budget_bytes: 4096,
+                d_k: 128,
+                max_hot_namespaces: 4,
+                sync_wal_on_write: false,
+                online: OnlineConfig::default(),
+                ..TenantManagerConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        for i in 0..21usize {
+            let out = mgr_init
+                .write(
+                    Some("f1"),
+                    format!("rule_{i:02}"),
+                    SourceType::Irreversible,
+                    f32::INFINITY,
+                    &unit_vec(128, 10 + i),
+                    None,
+                    None,
+                    format!("CRITICAL_OLD_RULE_{i:02}: refund cap is 100 USD."),
+                    "policy://v1".into(),
+                    false,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out.decision, WriteDecision::Lock);
+        }
+        let (st, _) = mgr_init.namespace_stats("f1").unwrap();
+        assert_eq!(st.used_bytes, 4040);
+        mgr_init.snapshot(Some("f1")).unwrap();
+    }
+
+    // Reopen on full 4040/4096 B budget with low-scoring controller.
+    let mgr = TenantManager::open(
+        TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 4096,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
+        },
+        Some(low_ctrl),
+    )
+    .unwrap();
+
+    // Case A: Attempt to overwrite existing `rule_05` with a Cheap write that controller rejects.
+    let out_a = mgr
+        .write(
+            Some("f1"),
+            "rule_05".into(),
+            SourceType::Cheap,
+            0.08,
+            &unit_vec(128, 15),
+            None,
+            None,
+            "Transient cheap noise overwrite attempt".into(),
+            "log://noise".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_a.decision, WriteDecision::Evict);
+
+    // Case B: Attempt a new Cheap write with `explicit_supersedes = Some("rule_06")` that controller rejects.
+    let out_b = mgr
+        .write(
+            Some("f1"),
+            "rule_06_new".into(),
+            SourceType::Cheap,
+            0.08,
+            &unit_vec(128, 16),
+            None,
+            None,
+            "Rejected supersede attempt".into(),
+            "log://noise2".into(),
+            false,
+            Some("rule_06"),
+        )
+        .unwrap();
+    assert_eq!(out_b.decision, WriteDecision::Evict);
+    assert!(
+        out_b.superseded_fact_ids.is_empty(),
+        "rejected write must not supersede rule_06: {:?}",
+        out_b.superseded_fact_ids
+    );
+
+    // Case C: Even WITHOUT a low-scoring controller (controller=None), a Cheap overwrite of `rule_07`
+    // that cannot evict Irreversible slots on full 4040/4096 B budget (when Ptr cap is blocked) or
+    // normal query of rule_05 and rule_06 MUST still return the original CRITICAL_OLD_RULE text!
+    let (h5, _) = mgr
+        .query_one("f1", &unit_vec(128, 15), "CRITICAL_OLD_RULE_05", 5, true, None, false, false, None)
+        .unwrap();
+    assert!(
+        h5.iter().any(|h| h.fact_id == "rule_05"
+            && h.text.as_deref().is_some_and(|t| t.contains("CRITICAL_OLD_RULE_05"))),
+        "old rule_05 was lost after rejected overwrite! hits={h5:?}"
+    );
+    let (h6, _) = mgr
+        .query_one("f1", &unit_vec(128, 16), "CRITICAL_OLD_RULE_06", 5, true, None, false, false, None)
+        .unwrap();
+    assert!(
+        h6.iter().any(|h| h.fact_id == "rule_06"
+            && h.text.as_deref().is_some_and(|t| t.contains("CRITICAL_OLD_RULE_06"))),
+        "old rule_06 was archived/lost after rejected supersede! hits={h6:?}"
+    );
+
+    // Snapshot & reload: both old rules must still survive restart!
+    mgr.snapshot(Some("f1")).unwrap();
+    drop(mgr);
+    let mgr2 = TenantManager::open(
+        TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 4096,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    for (fid, seed, needle) in [
+        ("rule_05", 15usize, "CRITICAL_OLD_RULE_05"),
+        ("rule_06", 16usize, "CRITICAL_OLD_RULE_06"),
+    ] {
+        let (hits, _) = mgr2
+            .query_one("f1", &unit_vec(128, seed), needle, 5, true, None, false, false, None)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_id == fid && h.text.as_deref().is_some_and(|t| t.contains(needle))),
+            "old {fid} lost after snapshot+restart! hits={hits:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v115_fix2_dimension_mismatch_error_on_reopen_different_dk() {
+    let dir = tmp_dir("v115_fix2_dk_mismatch");
+    {
+        let mgr128 = TenantManager::open(
+            TenantManagerConfig {
+                state_dir: dir.clone(),
+                budget_bytes: 16384,
+                d_k: 128,
+                max_hot_namespaces: 4,
+                sync_wal_on_write: false,
+                online: OnlineConfig::default(),
+                ..TenantManagerConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        mgr128
+            .write(
+                Some("prod_ns"),
+                "k1".into(),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &unit_vec(128, 1),
+                None,
+                None,
+                "Stored with d_k=128 invariant TOKEN_DK_128.".into(),
+                "doc://dk".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        mgr128.snapshot(Some("prod_ns")).unwrap();
+    }
+
+    // Reopen same state_dir with d_k=384 -> MUST return explicit dimension mismatch error naming 128 and 384!
+    let res384 = TenantManager::open(
+        TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 16384,
+            d_k: 384,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
+        },
+        None,
+    );
+    let err = match res384 {
+        Err(e) => e,
+        Ok(mgr384) => mgr384
+            .query_one("prod_ns", &unit_vec(384, 1), "TOKEN_DK_128", 5, true, None, false, false, None)
+            .expect_err("expected dimension mismatch error on d_k=384"),
+    };
+    assert!(
+        err.contains("128") && err.contains("384") && err.contains("dimension mismatch"),
+        "expected explicit dimension mismatch error mentioning 128 and 384, got: {err}"
+    );
+
+    // Reopen back with d_k=128 -> 100% works!
+    let mgr_ok = TenantManager::open(
+        TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 16384,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let (hits, _) = mgr_ok
+        .query_one("prod_ns", &unit_vec(128, 1), "TOKEN_DK_128", 5, true, None, false, false, None)
+        .unwrap();
+    assert!(hits.iter().any(|h| h.fact_id == "k1"), "fact k1 missing on d_k=128 reopen: {hits:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v115_fix3_compact_word_boundary_ellipsis_and_truncated_flag() {
+    use sense_core::compactor::{CompactConfig, CompactTurn, TurnKind, TurnRole, sense_compact};
+
+    let long_ru = "Обязательное правило биллинга: списание за быструю проверку, сохранение отчета и отправку уведомления клиенту выполняется строго транзакционно через очередь расчетов с обязательным ключом идемпотентности и повторной доставкой не более трех раз при временной ошибке базы данных.";
+    let short_ru = "Короткое правило: таймаут 5 секунд.";
+
+    let res = sense_compact(
+        &[
+            CompactTurn {
+                turn_id: "short_rule".into(),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: short_ru.to_string(),
+                token_count: 0,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+            CompactTurn {
+                turn_id: "long_rule".into(),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: long_ru.to_string(),
+                token_count: 0,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+        ],
+        CompactConfig {
+            target_token_budget: 48,
+            keep_recent_turns: 0,
+            enable_change_guard: false,
+            enable_pointerize: false,
+        },
+        None,
+    );
+    assert!(
+        res.out_total_tokens <= 48,
+        "budget exceeded: {}",
+        res.out_total_tokens
+    );
+    let t_short = res.turns.iter().find(|t| t.turn_id == "short_rule").expect("short_rule kept");
+    assert!(!t_short.truncated, "untruncated turn must report truncated=false");
+    let t_long = res.turns.iter().find(|t| t.turn_id == "long_rule").expect("long_rule kept");
+    assert!(t_long.truncated, "truncated turn must report truncated=true");
+    assert!(
+        t_long.text.ends_with("..."),
+        "truncated text must end with '...': {:?}",
+        t_long.text
+    );
+    // Ensure we did NOT cut mid-word: every word before "..." must match a full word of `long_ru`!
+    let prefix = t_long.text.trim_end_matches("...").trim();
+    let orig_words: Vec<&str> = long_ru.split_whitespace().collect();
+    let cut_words: Vec<&str> = prefix.split_whitespace().collect();
+    assert!(!cut_words.is_empty());
+    assert_eq!(
+        cut_words.as_slice(),
+        &orig_words[..cut_words.len()],
+        "must truncate cleanly on word boundary, got: {:?}",
+        t_long.text
+    );
+}
+
+#[test]
+fn test_v115_fix4_small_corpus_exact_code_survives_min_score() {
+    for n_docs in [1usize, 2, 3, 10] {
+        let dir = tmp_dir(&format!("v115_fix4_n{n_docs}"));
+        let mgr = TenantManager::open(
+            TenantManagerConfig {
+                state_dir: dir.clone(),
+                budget_bytes: 16384,
+                d_k: 128,
+                max_hot_namespaces: 4,
+                sync_wal_on_write: false,
+                online: OnlineConfig::default(),
+                ..TenantManagerConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let mut e0 = vec![0.0f32; 128];
+        e0[0] = 1.0;
+        mgr.write(
+            Some("sc"),
+            "airate_rule".into(),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &e0,
+            None,
+            None,
+            "Тарифный код AIRATE-9378 активирует приоритетную маршрутизацию.".into(),
+            "doc://airate".into(),
+            false,
+            None,
+        )
+        .unwrap();
+
+        for i in 1..n_docs {
+            let mut ei = vec![0.0f32; 128];
+            ei[i] = 1.0;
+            mgr.write(
+                Some("sc"),
+                format!("other_{i}"),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &ei,
+                None,
+                None,
+                format!("Стандартная заметка мониторинга номер {i} без кодов."),
+                format!("doc://o_{i}"),
+                false,
+                None,
+            )
+            .unwrap();
+        }
+
+        // Zero vector (or orthogonal vector) + min_score=0.40: exact code AIRATE-9378 MUST be found!
+        let zero_vec = vec![0.0f32; 128];
+        let (hits, _) = mgr
+            .query_one("sc", &zero_vec, "AIRATE-9378", 5, true, None, false, false, Some(0.40))
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_id == "airate_rule"),
+            "n_docs={n_docs}: exact code AIRATE-9378 lost under min_score=0.40! hits={hits:?}"
+        );
+
+        // Unrelated query with zero vector + min_score=0.40 MUST ABSTAIN!
+        let (abs, _) = mgr
+            .query_one("sc", &zero_vec, "погода в токио", 5, true, None, false, false, Some(0.40))
+            .unwrap();
+        assert!(
+            abs.is_empty(),
+            "n_docs={n_docs}: unrelated query must ABSTAIN, got {abs:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_v115_fix5a_bitemporal_as_of_without_vector_model_10_pairs() {
+    let dir = tmp_dir("v115_fix5a_as_of");
+    let mgr = TenantManager::open(
+        TenantManagerConfig {
+            state_dir: dir.clone(),
+            budget_bytes: 32768,
+            d_k: 128,
+            max_hot_namespaces: 4,
+            sync_wal_on_write: false,
+            online: OnlineConfig::default(),
+            ..TenantManagerConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let zero_vec = vec![0.0f32; 128];
+    let mut old_steps = Vec::new();
+    for i in 0..10usize {
+        let old_out = mgr
+            .write(
+                Some("bt"),
+                format!("cfg_old_{i}"),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &zero_vec,
+                None,
+                None,
+                format!("Policy ITEM_{i:02}: legacy limit is {} USD.", 100 + i * 10),
+                format!("doc://old_{i}"),
+                false,
+                None,
+            )
+            .unwrap();
+        old_steps.push(old_out.step);
+    }
+    for i in 0..10usize {
+        let old_fid = format!("cfg_old_{i}");
+        mgr.write(
+            Some("bt"),
+            format!("cfg_new_{i}"),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &zero_vec,
+            None,
+            None,
+            format!("Policy ITEM_{i:02}: updated limit is {} USD.", 500 + i * 10),
+            format!("doc://new_{i}"),
+            false,
+            Some(&old_fid),
+        )
+        .unwrap();
+    }
+
+    // 1. Current query (`as_of = None`): 0/10 old records leaked!
+    for i in 0..10usize {
+        let q = format!("ITEM_{i:02}");
+        let (cur_hits, _) = mgr
+            .query_one("bt", &zero_vec, &q, 5, true, None, false, false, None)
+            .unwrap();
+        assert!(
+            !cur_hits.iter().any(|h| h.fact_id == format!("cfg_old_{i}")),
+            "as_of=None leaked archived cfg_old_{i}: {cur_hits:?}"
+        );
+        assert!(
+            cur_hits.iter().any(|h| h.fact_id == format!("cfg_new_{i}")),
+            "as_of=None missing current cfg_new_{i}: {cur_hits:?}"
+        );
+    }
+
+    // 2. Point-in-time `as_of = Some(old_step)` with zero vector: 10/10 old records MUST be found!
+    let mut found_old = 0usize;
+    for (i, &t_old) in old_steps.iter().enumerate() {
+        let q = format!("ITEM_{i:02}");
+        let (hist_hits, _) = mgr
+            .query_one("bt", &zero_vec, &q, 5, true, Some(t_old), false, false, None)
+            .unwrap();
+        if hist_hits.iter().any(|h| {
+            h.fact_id == format!("cfg_old_{i}")
+                && h.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains(&format!("legacy limit is {} USD", 100 + i * 10)))
+        }) {
+            found_old += 1;
+        }
+    }
+    assert_eq!(
+        found_old, 10,
+        "expected 10/10 historical old records via as_of without vector model, got {found_old}/10"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

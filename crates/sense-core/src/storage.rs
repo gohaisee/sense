@@ -244,7 +244,22 @@ impl TenantManager {
         let wal = PayloadWal::open(&wal_path)?;
 
         // Discover existing persisted snapshots (legacy flat + 256-way sharded) AND WAL journal namespaces!
+        // Also validate that any persisted snapshot matches the requested `cfg.d_k`.
         let mut known = HashSet::new();
+        let check_snap_file = |ns_name: &str, sp: &std::path::Path, expected_dk: usize| -> Result<(), String> {
+            if let Ok(mut f) = fs::File::open(sp) {
+                let mut hdr = [0u8; 16];
+                if let Ok(n) = std::io::Read::read(&mut f, &mut hdr)
+                    && let Some(stored) = crate::engine::snapshot_stored_d_k(&hdr[..n])
+                    && stored != expected_dk
+                {
+                    return Err(format!(
+                        "index dimension mismatch for namespace '{ns_name}': stored d_k={stored}, requested d_k={expected_dk} (re-index into a fresh --state-dir or restart with --d-k {stored})"
+                    ));
+                }
+            }
+            Ok(())
+        };
         if let Ok(rd) = fs::read_dir(&snap_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
@@ -256,7 +271,9 @@ impl TenantManager {
                                 && let Some(stem) = sp.file_stem().and_then(|s| s.to_str())
                                 && !stem.starts_with('.')
                             {
-                                known.insert(normalize_namespace(Some(stem)));
+                                let ns_norm = normalize_namespace(Some(stem));
+                                check_snap_file(&ns_norm, &sp, cfg.d_k)?;
+                                known.insert(ns_norm);
                             }
                         }
                     }
@@ -264,12 +281,27 @@ impl TenantManager {
                     && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
                     && !stem.starts_with('.')
                 {
-                    known.insert(normalize_namespace(Some(stem)));
+                    let ns_norm = normalize_namespace(Some(stem));
+                    check_snap_file(&ns_norm, &p, cfg.d_k)?;
+                    known.insert(ns_norm);
                 }
             }
         }
         for jns in wal.journal_namespaces() {
-            known.insert(normalize_namespace(Some(&jns)));
+            let ns_norm = normalize_namespace(Some(&jns));
+            for op in wal.journal_entries_after(&ns_norm, 0) {
+                if let JournalOp::Write { key_vec, .. } = op
+                    && !key_vec.is_empty()
+                    && key_vec.len() != cfg.d_k
+                {
+                    let stored = key_vec.len();
+                    return Err(format!(
+                        "index dimension mismatch for namespace '{ns_norm}': stored d_k={stored}, requested d_k={} (re-index into a fresh --state-dir or restart with --d-k {stored})",
+                        cfg.d_k
+                    ));
+                }
+            }
+            known.insert(ns_norm);
         }
 
         let max_hot = cfg.max_hot_namespaces.max(1);
@@ -488,6 +520,14 @@ impl TenantManager {
         let mut was_cold_reload = false;
         let mut snap_step = 0u64;
         if let Ok(bytes) = fs::read(&snap_p) {
+            if let Some(stored_dk) = crate::engine::snapshot_stored_d_k(&bytes)
+                && stored_dk != self.cfg.d_k
+            {
+                return Err(format!(
+                    "index dimension mismatch for namespace '{ns}': stored d_k={stored_dk}, requested d_k={} (re-index into a fresh --state-dir or restart with --d-k {stored_dk})",
+                    self.cfg.d_k
+                ));
+            }
             if eng.load_snapshot_bytes(&bytes).is_ok() {
                 was_cold_reload = true;
                 snap_step = eng.cur_step();
@@ -504,12 +544,17 @@ impl TenantManager {
         // Replay any committed SWAL v1 journal entries newer than `snap_step` (eliminates SIGKILL loss!)
         let mut replayed_any = false;
         if let Ok(wal_guard) = self.wal.read() {
-            // Re-hydrate tags on restored active LOCK slots so tag search survives eviction/restart
+            // Re-hydrate tags on restored active LOCK slots and archived tokens for PTR history
             if was_cold_reload {
                 for h in eng.top_locks(256) {
                     let t = wal_guard.get_tags(ns, &h.fact_id);
                     if !t.is_empty() {
                         eng.set_fact_tags(&h.fact_id, t, h.payload.as_deref().unwrap_or(""));
+                    }
+                }
+                for arch_fid in eng.archived_ptr_fact_ids() {
+                    if let Some(txt) = wal_guard.get(ns, &arch_fid) {
+                        eng.hydrate_archived_tokens(&arch_fid, &txt);
                     }
                 }
             }
@@ -865,7 +910,7 @@ impl TenantManager {
                 &ctrl_used,
                 self.cfg.sync_wal_on_write,
             )?;
-        } else if src != SourceType::Irreversible && lam.is_finite() {
+        } else if dec != WriteDecision::Evict && src != SourceType::Irreversible && lam.is_finite() {
             let mut wal = self
                 .wal
                 .write()
@@ -967,7 +1012,7 @@ impl TenantManager {
             return Ok((Vec::new(), 0.0));
         };
 
-        let (raw_hits, hit_tags, q_us) = {
+        let (raw_hits, hit_tags, doc_count, q_us) = {
             let mut slot = handle
                 .slot
                 .lock()
@@ -1002,16 +1047,25 @@ impl TenantManager {
                 slot.engine.query(query_vec, step, Some(top_k))
             };
             let qus = t0.elapsed().as_secs_f64() * 1e6;
+            let dcount = slot.engine.lexical_doc_count();
             let tags_vec: Vec<Vec<String>> = hits
                 .iter()
                 .map(|h| slot.engine.fact_tags(&h.fact_id))
                 .collect();
-            (hits, tags_vec, qus)
+            (hits, tags_vec, dcount, qus)
         };
 
         if raw_hits.is_empty() {
             return Ok((Vec::new(), q_us));
         }
+
+        // Scale exact-match BM25 rescue threshold for tiny corpora (1-3 docs have smaller IDF).
+        let lex_rescue_thresh = match doc_count {
+            0 | 1 => 1.2f32,
+            2 => 2.0f32,
+            3 => 3.0f32,
+            _ => 4.0f32,
+        };
 
         // Check 1-hop direct hits against `min_score`: if NO direct hit passes, abstain cleanly
         // (2-hop bridges must never invent answers for irrelevant queries); if >= 1 direct hit
@@ -1021,7 +1075,7 @@ impl TenantManager {
         {
             let has_passing_direct = raw_hits
                 .iter()
-                .any(|h| !h.via_2hop && (h.dense_score >= ms || h.lexical_score >= 4.0));
+                .any(|h| !h.via_2hop && (h.dense_score >= ms || h.lexical_score >= lex_rescue_thresh));
             if !has_passing_direct {
                 return Ok((Vec::new(), q_us));
             }
@@ -1040,7 +1094,7 @@ impl TenantManager {
                 && ms.is_finite()
                 && !h.via_2hop
                 && h.dense_score < ms
-                && h.lexical_score < 4.0
+                && h.lexical_score < lex_rescue_thresh
             {
                 continue;
             }

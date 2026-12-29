@@ -142,6 +142,7 @@ pub struct CompactedTurn {
     pub out_tokens: usize,
     pub source_ref: String,
     pub superseded_by: Option<String>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -285,7 +286,7 @@ fn make_extractive_pointer(turn: &CompactTurn, orig_tok: usize) -> (String, usiz
     (stub, est)
 }
 
-/// Truncate a single turn's text cleanly to fit strictly within `max_tokens`.
+/// Truncate a single turn's text cleanly on a word boundary with `"..."` strictly within `max_tokens`.
 fn truncate_to_token_cap(text: &str, max_tokens: usize) -> (String, usize) {
     if max_tokens == 0 {
         return (String::new(), 0);
@@ -294,29 +295,57 @@ fn truncate_to_token_cap(text: &str, max_tokens: usize) -> (String, usize) {
     if cur <= max_tokens {
         return (text.to_string(), cur);
     }
-    // Conservative word/byte cap so estimate_tokens(out) <= max_tokens strictly!
+    // Prefer whole-word boundary with trailing "..." so Cyrillic/Latin words are never split mid-word.
     let mut out = String::new();
-    let max_words = ((max_tokens as f32) / 1.4).floor().max(1.0) as usize;
-    for (idx, w) in text.split_whitespace().take(max_words).enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    for w in text.split_whitespace() {
+        let mut cand = String::with_capacity(out.len() + w.len() + 4);
+        if !out.is_empty() {
+            cand.push_str(&out);
+            cand.push(' ');
         }
-        out.push_str(w);
-    }
-    let max_bytes = max_tokens.saturating_mul(3).max(4);
-    if out.len() > max_bytes {
-        out = safe_truncate_utf8(&out, max_bytes).to_string();
-    }
-    while estimate_tokens(&out) > max_tokens && !out.is_empty() {
-        let new_len = out.len() * 3 / 4;
-        if new_len == 0 {
-            out.clear();
+        cand.push_str(w);
+        cand.push_str("...");
+        if estimate_tokens(&cand) <= max_tokens {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(w);
+        } else {
             break;
         }
-        out = safe_truncate_utf8(&out, new_len).to_string();
     }
-    let tok = estimate_tokens(&out);
-    (out, tok)
+    if !out.is_empty() {
+        out.push_str("...");
+        let tok = estimate_tokens(&out);
+        return (out, tok);
+    }
+
+    // Fallback for a single giant token without whitespace: safe UTF-8 byte cut with "..." when it fits.
+    let max_bytes = max_tokens.saturating_mul(3).max(4);
+    let mut fallback = safe_truncate_utf8(text.trim(), max_bytes).to_string();
+    while !fallback.is_empty() {
+        let with_el = format!("{fallback}...");
+        let tok = estimate_tokens(&with_el);
+        if tok <= max_tokens {
+            return (with_el, tok);
+        }
+        let new_len = fallback.len() * 3 / 4;
+        if new_len == 0 {
+            break;
+        }
+        fallback = safe_truncate_utf8(&fallback, new_len).to_string();
+    }
+    let mut bare = safe_truncate_utf8(text.trim(), max_bytes).to_string();
+    while estimate_tokens(&bare) > max_tokens && !bare.is_empty() {
+        let new_len = bare.len() * 3 / 4;
+        if new_len == 0 {
+            bare.clear();
+            break;
+        }
+        bare = safe_truncate_utf8(&bare, new_len).to_string();
+    }
+    let tok = estimate_tokens(&bare);
+    (bare, tok)
 }
 
 /// Run 1ms Zero-LLM Context Compaction over `turns` strictly within `cfg.target_token_budget`.
@@ -548,10 +577,11 @@ pub fn sense_compact(
         })
     });
 
-    let mut chosen: Vec<(CompactAction, String, usize)> = vec![(CompactAction::Drop, String::new(), 0); n];
+    let mut chosen: Vec<(CompactAction, String, usize, bool)> =
+        vec![(CompactAction::Drop, String::new(), 0, false); n];
     for (i, sb) in superseded_by.iter().enumerate() {
         if sb.is_some() {
-            chosen[i] = (CompactAction::Superseded, String::new(), 0);
+            chosen[i] = (CompactAction::Superseded, String::new(), 0, false);
         }
     }
 
@@ -566,20 +596,21 @@ pub fn sense_compact(
         match c.preferred {
             CompactAction::KeepVerbatim => {
                 if c.verb_tok <= rem {
-                    chosen[c.idx] = (CompactAction::KeepVerbatim, turns[c.idx].text.clone(), c.verb_tok);
+                    chosen[c.idx] = (CompactAction::KeepVerbatim, turns[c.idx].text.clone(), c.verb_tok, false);
                     used_tokens += c.verb_tok;
                 } else if cfg.enable_pointerize
                     && let Some(ref pt) = c.ptr_text
                     && c.ptr_tok <= rem
                 {
                     // Graceful downgrade from Verbatim to Pointer when tight on budget!
-                    chosen[c.idx] = (CompactAction::Pointerize, pt.clone(), c.ptr_tok);
+                    chosen[c.idx] = (CompactAction::Pointerize, pt.clone(), c.ptr_tok, false);
                     used_tokens += c.ptr_tok;
                 } else if c.priority_tier == 0 && rem >= 12 {
                     // Mandatory rule/system turn that barely exceeded remaining budget: safe UTF-8 truncate
                     let (tr, tr_tok) = truncate_to_token_cap(&turns[c.idx].text, rem);
                     if tr_tok > 0 && tr_tok <= rem {
-                        chosen[c.idx] = (CompactAction::KeepVerbatim, tr, tr_tok);
+                        let was_truncated = tr != turns[c.idx].text;
+                        chosen[c.idx] = (CompactAction::KeepVerbatim, tr, tr_tok, was_truncated);
                         used_tokens += tr_tok;
                     }
                 }
@@ -588,7 +619,7 @@ pub fn sense_compact(
                 if let Some(ref pt) = c.ptr_text
                     && c.ptr_tok <= rem
                 {
-                    chosen[c.idx] = (CompactAction::Pointerize, pt.clone(), c.ptr_tok);
+                    chosen[c.idx] = (CompactAction::Pointerize, pt.clone(), c.ptr_tok, false);
                     used_tokens += c.ptr_tok;
                 }
             }
@@ -605,7 +636,7 @@ pub fn sense_compact(
     let mut out_total = 0usize;
 
     for (i, t) in turns.iter().enumerate() {
-        let (act, txt, otok) = &chosen[i];
+        let (act, txt, otok, trunc) = &chosen[i];
         match act {
             CompactAction::KeepVerbatim => {
                 kept_v += 1;
@@ -620,6 +651,7 @@ pub fn sense_compact(
                     out_tokens: *otok,
                     source_ref: t.source_ref.clone(),
                     superseded_by: None,
+                    truncated: *trunc,
                 });
             }
             CompactAction::Pointerize => {
@@ -635,6 +667,7 @@ pub fn sense_compact(
                     out_tokens: *otok,
                     source_ref: t.source_ref.clone(),
                     superseded_by: None,
+                    truncated: false,
                 });
             }
             CompactAction::Drop => drop_c += 1,

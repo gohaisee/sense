@@ -466,6 +466,8 @@ pub struct SenseCoreEngine {
     fid_to_doc: HashMap<String, u32>,
     doc_to_fid: HashMap<u32, String>,
     tags_map: HashMap<String, Vec<String>>,
+    /// Compact sorted unique token hashes for archived (`valid_to != 0`) slots, used only by `as_of` / `include_history`.
+    archived_tokens: HashMap<String, Vec<u32>>,
     scratch_lex: Vec<(u32, f32, f32)>,
     scratch_graph: Vec<(u32, f32)>,
 
@@ -515,6 +517,7 @@ impl SenseCoreEngine {
             fid_to_doc: HashMap::with_capacity(cap_ptr),
             doc_to_fid: HashMap::with_capacity(cap_ptr),
             tags_map: HashMap::new(),
+            archived_tokens: HashMap::new(),
             scratch_lex: Vec::with_capacity(32),
             scratch_graph: Vec::with_capacity(16),
             config,
@@ -592,6 +595,8 @@ impl SenseCoreEngine {
         self.scratch_lex.clear();
         self.scratch_graph.clear();
         let init_used = base_overhead(self.config.budget_bytes);
+        self.tags_map.clear();
+        self.archived_tokens.clear();
         self.used_bytes = init_used;
         self.peak_bytes = init_used;
         self.ptr_used_bytes = 0;
@@ -616,6 +621,40 @@ impl SenseCoreEngine {
     #[inline]
     pub fn cur_step(&self) -> u64 {
         self.cur_step
+    }
+
+    /// Number of active documents currently indexed in the BM25 lexical index.
+    #[inline]
+    pub fn lexical_doc_count(&self) -> usize {
+        self.lexical.doc_count()
+    }
+
+    /// Return fact IDs of archived (`valid_to != 0`) PTR slots (for WAL token hydration on cold reload).
+    pub fn archived_ptr_fact_ids(&self) -> Vec<String> {
+        (0..self.ptrs.len())
+            .filter(|&i| self.ptrs.valid_to[i] != 0)
+            .map(|i| self.ptrs.fact_ids[i].clone())
+            .collect()
+    }
+
+    /// Populate archived lexical tokens for an archived slot (used on cold reload from WAL).
+    pub fn hydrate_archived_tokens(&mut self, fact_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let toks = Self::extract_sorted_unique_tokens(text);
+        if !toks.is_empty() {
+            self.archived_tokens.insert(fact_id.to_string(), toks);
+        }
+    }
+
+    fn extract_sorted_unique_tokens(text: &str) -> Vec<u32> {
+        let mut raw = Vec::with_capacity(32);
+        crate::lexical::tokenize_to_hashes(text, &mut raw, 128);
+        let mut hashes: Vec<u32> = raw.into_iter().map(|(h, _)| h).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
     }
 
     /// Serialize the current active 1.58-bit ternary controller to `.sbit` bytes.
@@ -857,6 +896,7 @@ impl SenseCoreEngine {
                 let fid = self.locks.fact_ids[sr.idx].clone();
                 self.index.remove(&fid);
                 self.lexical_remove(&fid);
+                self.archived_tokens.remove(&fid);
                 if let Some(moved_fid) = self.locks.swap_remove(sr.idx) {
                     self.index.insert(moved_fid, SlotRef { mode: SlotMode::Lock, idx: sr.idx });
                 }
@@ -866,6 +906,7 @@ impl SenseCoreEngine {
                 let fid = self.ptrs.fact_ids[sr.idx].clone();
                 self.index.remove(&fid);
                 self.lexical_remove(&fid);
+                self.archived_tokens.remove(&fid);
                 if let Some(moved_fid) = self.ptrs.swap_remove(sr.idx) {
                     self.index.insert(moved_fid, SlotRef { mode: SlotMode::Ptr, idx: sr.idx });
                 }
@@ -930,12 +971,36 @@ impl SenseCoreEngine {
         let Some(&sr) = self.index.get(old_fact_id) else {
             return false;
         };
+        // Check active status BEFORE mutating lexical index.
+        let is_active = match sr.mode {
+            SlotMode::Lock => self.locks.valid_to[sr.idx] == 0,
+            SlotMode::Ptr => self.ptrs.valid_to[sr.idx] == 0,
+        };
+        if !is_active {
+            return false;
+        }
+        // Snapshot sorted unique tokens for point-in-time `as_of` / `include_history` lexical recall
+        // before removing the slot from the active BM25 index (so `as_of=None` stays 0% stale).
+        let archived_toks = self
+            .fid_to_doc
+            .get(old_fact_id)
+            .and_then(|&did| self.lexical.get_doc_tokens(did))
+            .map(|s| s.to_vec())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if sr.mode == SlotMode::Lock && !self.locks.payloads[sr.idx].is_empty() {
+                    let toks = Self::extract_sorted_unique_tokens(&self.locks.payloads[sr.idx]);
+                    if toks.is_empty() { None } else { Some(toks) }
+                } else {
+                    None
+                }
+            });
+        if let Some(toks) = archived_toks {
+            self.archived_tokens.insert(old_fact_id.to_string(), toks);
+        }
         self.lexical_remove(old_fact_id);
         match sr.mode {
             SlotMode::Lock => {
-                if self.locks.valid_to[sr.idx] != 0 {
-                    return false;
-                }
                 self.locks.valid_to[sr.idx] = step.max(1);
                 self.locks.superseded_by[sr.idx] = new_fact_id.to_string();
                 let l_new = self.aging_l;
@@ -946,9 +1011,6 @@ impl SenseCoreEngine {
                 true
             }
             SlotMode::Ptr => {
-                if self.ptrs.valid_to[sr.idx] != 0 {
-                    return false;
-                }
                 self.ptrs.valid_to[sr.idx] = step.max(1);
                 self.ptrs.superseded_by[sr.idx] = new_fact_id.to_string();
                 true
@@ -972,14 +1034,14 @@ impl SenseCoreEngine {
         auto_supersede: bool,
         explicit_supersedes: Option<&str>,
     ) -> (WriteDecision, f32, Vec<String>, Vec<String>) {
-        let mut superseded = Vec::new();
-        let mut contradictions = Vec::new();
+        let mut to_sup: Vec<String> = Vec::new();
+        let mut contradictions: Vec<String> = Vec::new();
 
         if let Some(old_fid) = explicit_supersedes
             && old_fid != fact_id
-            && self.supersede_slot(old_fid, &fact_id, step)
+            && self.index.contains_key(old_fid)
         {
-            superseded.push(old_fid.to_string());
+            to_sup.push(old_fid.to_string());
         }
 
         if auto_supersede && !payload.is_empty() && key_vec.len() == self.config.d_k {
@@ -1009,23 +1071,23 @@ impl SenseCoreEngine {
                     }
                 }
             }
-            let mut to_sup: Vec<String> = Vec::new();
             for &(idx, cos) in &cands[..n_cands] {
                 let rel = check_zero_llm_supersede(&self.locks.payloads[idx], &payload, cos);
                 match rel {
-                    SupersedeRelation::Supersede => to_sup.push(self.locks.fact_ids[idx].clone()),
+                    SupersedeRelation::Supersede => {
+                        let fid = &self.locks.fact_ids[idx];
+                        if !to_sup.iter().any(|x| x == fid) {
+                            to_sup.push(fid.clone());
+                        }
+                    }
                     SupersedeRelation::Contradict => contradictions.push(self.locks.fact_ids[idx].clone()),
                     SupersedeRelation::Distinct => {}
                 }
             }
-            for old_fid in to_sup {
-                if self.supersede_slot(&old_fid, &fact_id, step) {
-                    superseded.push(old_fid);
-                }
-            }
         }
 
-        let (dec, score) = self.write(
+        // Apply pending supersedes ONLY if the new write is actually admitted (`dec != Evict`).
+        let (dec, score, superseded) = self.write_inner(
             fact_id,
             step,
             source_type,
@@ -1034,24 +1096,41 @@ impl SenseCoreEngine {
             ctrl_features_base,
             payload,
             source_ref,
+            &to_sup,
         );
         (dec, score, superseded, contradictions)
     }
 
-    fn free_space(&mut self, need: usize, cand_dens: f64, cand_src: SourceType, cand_lam: f32) -> bool {
+    fn free_space_with_reserved(
+        &mut self,
+        need: usize,
+        reclaim_bytes: usize,
+        cand_dens: f64,
+        cand_src: SourceType,
+        cand_lam: f32,
+        protected_fids: &[&str],
+    ) -> bool {
+        if need > self.config.budget_bytes {
+            return false;
+        }
         let cand_is_irrev = Self::recoverability_tier(cand_src, cand_lam) == 2;
         // Tie-break identical densities deterministically by oldest insertion step (matching Python dict order!)
         // Enforce recoverability economy: recoverable candidates (`Cheap` / `Tool`) NEVER evict
         // `Irreversible` slots, and `Irreversible` candidates always evict/downgrade recoverable slots first.
         // Within recoverable slots, density (`value / bytes`) naturally downgrades `Cheap LOCK` and
         // `Tool LOCK` before ever touching high-density 40B Elastic PTR slots.
-        while self.used_bytes + need > self.config.budget_bytes && !self.index.is_empty() {
+        while self.used_bytes.saturating_sub(reclaim_bytes) + need > self.config.budget_bytes
+            && !self.index.is_empty()
+        {
             let mut best_ref: Option<SlotRef> = None;
             let mut best_is_irrev = true;
             let mut min_d = f64::INFINITY;
             let mut best_step = u64::MAX;
 
             for i in 0..self.locks.len() {
+                if protected_fids.contains(&self.locks.fact_ids[i].as_str()) {
+                    continue;
+                }
                 let is_irrev = Self::recoverability_tier(self.locks.srcs[i], self.locks.lams[i]) == 2;
                 if is_irrev && !cand_is_irrev {
                     continue;
@@ -1076,6 +1155,9 @@ impl SenseCoreEngine {
                 }
             }
             for i in 0..self.ptrs.len() {
+                if protected_fids.contains(&self.ptrs.fact_ids[i].as_str()) {
+                    continue;
+                }
                 let is_irrev = Self::recoverability_tier(self.ptrs.srcs[i], self.ptrs.lams[i]) == 2;
                 if is_irrev && !cand_is_irrev {
                     continue;
@@ -1137,7 +1219,7 @@ impl SenseCoreEngine {
                 self.last_evicted_fact_ids.push(evicted_fid);
             }
         }
-        self.used_bytes + need <= self.config.budget_bytes
+        self.used_bytes.saturating_sub(reclaim_bytes) + need <= self.config.budget_bytes
     }
 
     /// Write a fact using precomputed causal `ctrl_features` (without live ctx4, appended internally).
@@ -1154,6 +1236,33 @@ impl SenseCoreEngine {
         payload: String,
         source_ref: String,
     ) -> (WriteDecision, f32) {
+        let (dec, p_reuse, _) = self.write_inner(
+            fact_id,
+            step,
+            source_type,
+            lam,
+            key_vec,
+            ctrl_features_base,
+            payload,
+            source_ref,
+            &[],
+        );
+        (dec, p_reuse)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_inner(
+        &mut self,
+        fact_id: String,
+        step: u64,
+        source_type: SourceType,
+        lam: f32,
+        key_vec: &[f32],
+        ctrl_features_base: &[f32],
+        payload: String,
+        source_ref: String,
+        pending_supersedes: &[String],
+    ) -> (WriteDecision, f32, Vec<String>) {
         self.total_writes += 1;
         self.cur_step = step;
         self.last_evicted_fact_ids.clear();
@@ -1200,21 +1309,42 @@ impl SenseCoreEngine {
             p_reuse = p_reuse.max(0.85);
         }
 
-        // If already resident, remove old slot before re-admitting cleanly
-        if let Some(&existing) = self.index.get(&fact_id) {
-            if let Some(online) = self.online.as_mut() {
-                online.remove_resident_feat(fid_hash);
+        // Preserve any existing slot for `fact_id` (and pending supersedes) until admission succeeds!
+        let existing_ref = self.index.get(&fact_id).copied();
+        let old_slot_bytes = match existing_ref {
+            Some(sr) => match sr.mode {
+                SlotMode::Lock => self.lock_bytes,
+                SlotMode::Ptr => self.ptr_bytes,
+            },
+            None => 0,
+        };
+        let old_ptr_bytes = match existing_ref {
+            Some(sr) if sr.mode == SlotMode::Ptr => self.ptr_bytes,
+            _ => 0,
+        };
+        let mut supersede_reclaim = 0usize;
+        for old_fid in pending_supersedes {
+            if old_fid != &fact_id
+                && let Some(&sr) = self.index.get(old_fid)
+                && sr.mode == SlotMode::Lock
+                && self.locks.valid_to[sr.idx] == 0
+                && self.used_bytes.saturating_sub(self.lock_bytes) + self.ptr_bytes
+                    <= self.config.budget_bytes
+            {
+                supersede_reclaim =
+                    supersede_reclaim.saturating_add(self.lock_bytes.saturating_sub(self.ptr_bytes));
             }
-            self.delete_slot(existing);
         }
+        let total_reclaim = old_slot_bytes.saturating_add(supersede_reclaim);
 
-        let fill_ratio = (self.used_bytes as f32) / (self.config.budget_bytes.max(1) as f32);
+        let effective_used = self.used_bytes.saturating_sub(old_slot_bytes);
+        let fill_ratio = (effective_used as f32) / (self.config.budget_bytes.max(1) as f32);
         self.cur_pressure = self.config.gate.pressure(fill_ratio, self.total_writes, self.cap_lock);
         let (t_irrev, t_rec) = self.config.gate.effective_thresholds(self.cur_pressure);
         let is_irrev = source_type == SourceType::Irreversible || !lam.is_finite() || lam >= 1.0;
         let explicit_irrev_free_budget = source_type == SourceType::Irreversible
             && self.cur_pressure == 0.0
-            && self.used_bytes.saturating_add(self.lock_bytes) <= self.config.budget_bytes;
+            && effective_used.saturating_add(self.lock_bytes) <= self.config.budget_bytes;
         let thresh = if explicit_irrev_free_budget {
             0.0
         } else if is_irrev {
@@ -1241,7 +1371,15 @@ impl SenseCoreEngine {
                 );
             }
             self.total_evicts += 1;
-            return (WriteDecision::Evict, p_reuse);
+            return (WriteDecision::Evict, p_reuse, Vec::new());
+        }
+
+        let mut protected_fids: Vec<&str> = Vec::with_capacity(1 + pending_supersedes.len());
+        if existing_ref.is_some() {
+            protected_fids.push(fact_id.as_str());
+        }
+        for s in pending_supersedes {
+            protected_fids.push(s.as_str());
         }
 
         let init_mode = self.choose_initial_mode(source_type, lam);
@@ -1258,70 +1396,102 @@ impl SenseCoreEngine {
         };
         let cand_dens = self.density_formula(init_mode, source_type, lam, stored_p, 1, step, init_l_base);
 
-        if self.free_space(need, cand_dens, source_type, lam) {
-            match init_mode {
-                SlotMode::Lock => {
-                    let mut k_i8 = [0i8; 512];
-                    encode_lock_key_int8(key_vec, &mut k_i8[..self.config.d_k]);
-                    let idx = self.locks.push(
-                        fact_id.clone(),
-                        &k_i8[..self.config.d_k],
-                        step,
-                        step,
-                        1,
-                        source_type,
-                        lam,
-                        stored_p,
-                        init_l_base,
-                        payload.clone(),
-                        source_ref,
-                    );
-                    self.lexical_upsert(&fact_id, &payload);
-                    self.index.insert(fact_id, SlotRef { mode: SlotMode::Lock, idx });
-                    if let Some(online) = self.online.as_mut() {
-                        online.record_resident_feat(fid_hash, &feat[..feat_dim]);
-                    }
-                    self.used_bytes += self.lock_bytes;
-                    self.peak_bytes = self.peak_bytes.max(self.used_bytes);
-                    debug_assert!(self.used_bytes <= self.config.budget_bytes);
-                    return (WriteDecision::Lock, p_reuse);
-                }
-                SlotMode::Ptr => {
-                    let mut k_u8 = [0u8; 128];
-                    encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
-                    let idx = self.ptrs.push(
-                        fact_id.clone(),
-                        &k_u8[..self.ptr_key_bytes],
-                        step,
-                        step,
-                        1,
-                        source_type,
-                        lam,
-                        stored_p,
-                        init_l_base,
-                        source_ref,
-                    );
-                    self.lexical_upsert(&fact_id, &payload);
-                    self.index.insert(fact_id, SlotRef { mode: SlotMode::Ptr, idx });
-                    if let Some(online) = self.online.as_mut() {
-                        online.record_resident_feat(fid_hash, &feat[..feat_dim]);
-                    }
-                    self.used_bytes += self.ptr_bytes;
-                    self.ptr_used_bytes += self.ptr_bytes;
-                    self.peak_bytes = self.peak_bytes.max(self.used_bytes);
-                    debug_assert!(self.used_bytes <= self.config.budget_bytes);
-                    return (WriteDecision::Pointerize, p_reuse);
-                }
+        let admitted_mode = if self.free_space_with_reserved(
+            need,
+            total_reclaim,
+            cand_dens,
+            source_type,
+            lam,
+            &protected_fids,
+        ) {
+            Some(init_mode)
+        } else if init_mode == SlotMode::Lock
+            && !is_irrev
+            && (self.ptr_used_bytes.saturating_sub(old_ptr_bytes) + self.ptr_bytes
+                <= self.ptr_cap_bytes_for(p_reuse))
+        {
+            // Graceful fallback to PTR if LOCK couldn't fit a recoverable item
+            let ptr_dens =
+                self.density_formula(SlotMode::Ptr, source_type, lam, stored_p, 1, step, init_l_base);
+            if self.free_space_with_reserved(
+                self.ptr_bytes,
+                total_reclaim,
+                ptr_dens,
+                source_type,
+                lam,
+                &protected_fids,
+            ) {
+                Some(SlotMode::Ptr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(final_mode) = admitted_mode else {
+            if let Some(online) = self.online.as_mut() {
+                let mut k_u8 = [0u8; 128];
+                encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
+                let (fq, fs) = quantize_feat80(&feat[..feat_dim]);
+                online.push_ghost(
+                    self.controller.as_mut(),
+                    fid_hash,
+                    &k_u8[..self.ptr_key_bytes],
+                    fq,
+                    fs,
+                    lam,
+                    source_type,
+                    false,
+                    step,
+                );
+            }
+            self.total_evicts += 1;
+            return (WriteDecision::Evict, p_reuse, Vec::new());
+        };
+
+        // Admission guaranteed: commit pending supersedes and remove previous version of `fact_id`.
+        let mut superseded = Vec::with_capacity(pending_supersedes.len());
+        for old_fid in pending_supersedes {
+            if old_fid != &fact_id && self.supersede_slot(old_fid, &fact_id, step) {
+                superseded.push(old_fid.clone());
             }
         }
+        if let Some(&cur_existing) = self.index.get(&fact_id) {
+            if let Some(online) = self.online.as_mut() {
+                online.remove_resident_feat(fid_hash);
+            }
+            self.delete_slot(cur_existing);
+        }
 
-        // Graceful fallback to PTR if LOCK couldn't fit a recoverable item
-        if init_mode == SlotMode::Lock
-            && !is_irrev
-            && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes_for(p_reuse))
-        {
-            let ptr_dens = self.density_formula(SlotMode::Ptr, source_type, lam, stored_p, 1, step, init_l_base);
-            if self.free_space(self.ptr_bytes, ptr_dens, source_type, lam) {
+        match final_mode {
+            SlotMode::Lock => {
+                let mut k_i8 = [0i8; 512];
+                encode_lock_key_int8(key_vec, &mut k_i8[..self.config.d_k]);
+                let idx = self.locks.push(
+                    fact_id.clone(),
+                    &k_i8[..self.config.d_k],
+                    step,
+                    step,
+                    1,
+                    source_type,
+                    lam,
+                    stored_p,
+                    init_l_base,
+                    payload.clone(),
+                    source_ref,
+                );
+                self.lexical_upsert(&fact_id, &payload);
+                self.index.insert(fact_id, SlotRef { mode: SlotMode::Lock, idx });
+                if let Some(online) = self.online.as_mut() {
+                    online.record_resident_feat(fid_hash, &feat[..feat_dim]);
+                }
+                self.used_bytes += self.lock_bytes;
+                self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+                debug_assert!(self.used_bytes <= self.config.budget_bytes);
+                (WriteDecision::Lock, p_reuse, superseded)
+            }
+            SlotMode::Ptr => {
                 let mut k_u8 = [0u8; 128];
                 encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
                 let idx = self.ptrs.push(
@@ -1332,7 +1502,7 @@ impl SenseCoreEngine {
                     1,
                     source_type,
                     lam,
-                    p_reuse,
+                    stored_p,
                     init_l_base,
                     source_ref,
                 );
@@ -1345,28 +1515,9 @@ impl SenseCoreEngine {
                 self.ptr_used_bytes += self.ptr_bytes;
                 self.peak_bytes = self.peak_bytes.max(self.used_bytes);
                 debug_assert!(self.used_bytes <= self.config.budget_bytes);
-                return (WriteDecision::Pointerize, p_reuse);
+                (WriteDecision::Pointerize, p_reuse, superseded)
             }
         }
-
-        if let Some(online) = self.online.as_mut() {
-            let mut k_u8 = [0u8; 128];
-            encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
-            let (fq, fs) = quantize_feat80(&feat[..feat_dim]);
-            online.push_ghost(
-                self.controller.as_mut(),
-                fid_hash,
-                &k_u8[..self.ptr_key_bytes],
-                fq,
-                fs,
-                lam,
-                source_type,
-                false,
-                step,
-            );
-        }
-        self.total_evicts += 1;
-        (WriteDecision::Evict, p_reuse)
     }
 
     /// Hot-path Two-Tier L1 (INT8 LOCK) -> L2 (SIMD BitPointer) ranking.
@@ -1663,38 +1814,116 @@ impl SenseCoreEngine {
             }
         };
 
-        let mut cands: Vec<(SlotRef, f32)> = Vec::with_capacity(k * 4);
+        let mut q_toks: Vec<(u32, u16)> = Vec::new();
+        if !query_text.is_empty() && lex_weight > 0.0 {
+            let mut raw_q = Vec::with_capacity(32);
+            crate::lexical::tokenize_to_hashes(query_text, &mut raw_q, 128);
+            raw_q.sort_unstable_by_key(|&(h, _)| h);
+            for (h, w) in raw_q {
+                if let Some(last) = q_toks.last_mut()
+                    && last.0 == h
+                {
+                    if w > last.1 {
+                        last.1 = w;
+                    }
+                } else {
+                    q_toks.push((h, w));
+                }
+            }
+        }
+        let score_slot_tokens = |toks: &[u32], q_toks: &[(u32, u16)]| -> f32 {
+            if toks.is_empty() || q_toks.is_empty() {
+                return 0.0;
+            }
+            let mut matched_w = 0.0f32;
+            let mut matched_cnt = 0usize;
+            for &(qh, qw) in q_toks {
+                if toks.binary_search(&qh).is_ok() {
+                    matched_w += f32::from(qw);
+                    matched_cnt += 1;
+                }
+            }
+            if matched_cnt == 0 {
+                return 0.0;
+            }
+            let frac = (matched_cnt as f32) / (q_toks.len() as f32);
+            matched_w * (1.0 + 0.5 * frac)
+        };
+
+        let mut cands: Vec<(SlotRef, f32, f32, f32)> = Vec::with_capacity(k * 4);
         for i in 0..self.locks.len() {
             if !matches_time(self.locks.valid_from[i], self.locks.valid_to[i]) {
                 continue;
             }
-            let sc = qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
-            if sc >= self.config.lock_thresh {
-                cands.push((SlotRef { mode: SlotMode::Lock, idx: i }, sc));
+            let dense_sc =
+                qr.score_lock_key(&self.locks.keys_i8[i * d_k..(i + 1) * d_k], self.locks.norms_i8[i]);
+            let lex_sc = if q_toks.is_empty() {
+                0.0
+            } else {
+                let fid = &self.locks.fact_ids[i];
+                if let Some(&did) = self.fid_to_doc.get(fid)
+                    && let Some(toks) = self.lexical.get_doc_tokens(did)
+                {
+                    score_slot_tokens(toks, &q_toks)
+                } else if let Some(toks) = self.archived_tokens.get(fid) {
+                    score_slot_tokens(toks, &q_toks)
+                } else if !self.locks.payloads[i].is_empty() {
+                    let toks = Self::extract_sorted_unique_tokens(&self.locks.payloads[i]);
+                    score_slot_tokens(&toks, &q_toks)
+                } else {
+                    0.0
+                }
+            };
+            if dense_sc >= self.config.lock_thresh || lex_sc > 0.0 {
+                let combined = if dense_sc >= self.config.lock_thresh {
+                    dense_sc + 0.25 * lex_sc
+                } else {
+                    0.25 * lex_sc
+                };
+                cands.push((SlotRef { mode: SlotMode::Lock, idx: i }, combined, dense_sc, lex_sc));
             }
         }
         for i in 0..self.ptrs.len() {
             if !matches_time(self.ptrs.valid_from[i], self.ptrs.valid_to[i]) {
                 continue;
             }
-            let sc = qr.score_ptr_key(&self.ptrs.keys_u8[i * kb..(i + 1) * kb]);
-            if sc >= self.config.sim_thresh {
-                cands.push((SlotRef { mode: SlotMode::Ptr, idx: i }, sc));
+            let dense_sc = qr.score_ptr_key(&self.ptrs.keys_u8[i * kb..(i + 1) * kb]);
+            let lex_sc = if q_toks.is_empty() {
+                0.0
+            } else {
+                let fid = &self.ptrs.fact_ids[i];
+                if let Some(&did) = self.fid_to_doc.get(fid)
+                    && let Some(toks) = self.lexical.get_doc_tokens(did)
+                {
+                    score_slot_tokens(toks, &q_toks)
+                } else if let Some(toks) = self.archived_tokens.get(fid) {
+                    score_slot_tokens(toks, &q_toks)
+                } else {
+                    0.0
+                }
+            };
+            if dense_sc >= self.config.sim_thresh || lex_sc > 0.0 {
+                let combined = if dense_sc >= self.config.sim_thresh {
+                    dense_sc + 0.25 * lex_sc
+                } else {
+                    0.25 * lex_sc
+                };
+                cands.push((SlotRef { mode: SlotMode::Ptr, idx: i }, combined, dense_sc, lex_sc));
             }
         }
         cands.sort_by(|a, b| b.1.total_cmp(&a.1));
         cands.truncate(k);
 
         let mut out = Vec::with_capacity(cands.len());
-        for (sr, sc) in cands {
+        for (sr, sc, dense_sc, lex_sc) in cands {
             match sr.mode {
                 SlotMode::Lock => {
                     out.push(QueryHit {
                         fact_id: self.locks.fact_ids[sr.idx].clone(),
                         mode: SlotMode::Lock,
                         score: sc,
-                        dense_score: sc,
-                        lexical_score: 0.0,
+                        dense_score: dense_sc,
+                        lexical_score: lex_sc,
                         via_2hop: false,
                         lam: 0.0,
                         source_type: self.locks.srcs[sr.idx],
@@ -1715,8 +1944,8 @@ impl SenseCoreEngine {
                         fact_id: self.ptrs.fact_ids[sr.idx].clone(),
                         mode: SlotMode::Ptr,
                         score: sc,
-                        dense_score: sc,
-                        lexical_score: 0.0,
+                        dense_score: dense_sc,
+                        lexical_score: lex_sc,
                         via_2hop: false,
                         lam: if lam.is_finite() { lam } else { 0.0 },
                         source_type: self.ptrs.srcs[sr.idx],
@@ -2539,14 +2768,24 @@ impl SenseCoreEngine {
         self.fid_to_doc.clear();
         self.doc_to_fid.clear();
         self.next_doc_id = 1;
-        // Rebuild lexical index strictly from ACTIVE restored LOCK payloads
+        // Rebuild lexical index strictly from ACTIVE restored LOCK payloads, and archived token index from archived LOCKs.
         self.tags_map.clear();
-        let restored_locks: Vec<(String, String)> = (0..self.locks.len())
-            .filter(|&i| self.locks.valid_to[i] == 0)
-            .map(|i| (self.locks.fact_ids[i].clone(), self.locks.payloads[i].clone()))
+        self.archived_tokens.clear();
+        let restored_locks: Vec<(String, String, u64)> = (0..self.locks.len())
+            .map(|i| {
+                (
+                    self.locks.fact_ids[i].clone(),
+                    self.locks.payloads[i].clone(),
+                    self.locks.valid_to[i],
+                )
+            })
             .collect();
-        for (fid, pl) in restored_locks {
-            self.lexical_upsert(&fid, &pl);
+        for (fid, pl, vt) in restored_locks {
+            if vt == 0 {
+                self.lexical_upsert(&fid, &pl);
+            } else if !pl.is_empty() {
+                self.hydrate_archived_tokens(&fid, &pl);
+            }
         }
         self.used_bytes = tmp_used;
         self.peak_bytes = tmp_used;
@@ -2561,6 +2800,18 @@ impl SenseCoreEngine {
         self.last_downgraded_fact_ids.clear();
         Ok(())
     }
+}
+
+/// Inspect the stored key dimension `d_k` from an SSNP v1..=v4 snapshot header without decoding slots.
+pub fn snapshot_stored_d_k(data: &[u8]) -> Option<usize> {
+    if data.len() < 11 || &data[0..4] != b"SSNP" {
+        return None;
+    }
+    let version = data[4];
+    if !(1..=4).contains(&version) {
+        return None;
+    }
+    Some(u16::from_le_bytes([data[9], data[10]]) as usize)
 }
 
 /// Insert `(idx, score)` into a tiny descending-sorted top-k buffer without allocating,

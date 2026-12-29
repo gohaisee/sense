@@ -200,6 +200,11 @@ impl LexicalIndex {
         self.doc_lens.len()
     }
 
+    /// Return the sorted unique token hashes currently indexed for `doc_id`.
+    pub fn get_doc_tokens(&self, doc_id: u32) -> Option<&[u32]> {
+        self.doc_tokens.get(&doc_id).map(Vec::as_slice)
+    }
+
     /// Estimate exact RAM bytes of the inverted index tables.
     pub fn approx_bytes(&self) -> usize {
         let post_b: usize = self.postings.values().map(|v| 16 + v.len() * 6).sum();
