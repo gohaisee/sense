@@ -133,9 +133,14 @@ impl NativeEncoder {
         is_query: bool,
         supplied_vec: Option<&[f32]>,
     ) -> Result<EncodedOutput, String> {
-        if let Some(v) = supplied_vec
-            && v.len() == self.d_k()
-        {
+        if let Some(v) = supplied_vec {
+            if v.len() != self.d_k() {
+                return Err(format!(
+                    "vector dim mismatch: got {}, expected {}",
+                    v.len(),
+                    self.d_k()
+                ));
+            }
             return Ok((v.to_vec(), None, 0.0));
         }
         match self {
@@ -150,7 +155,16 @@ impl NativeEncoder {
                 let raw = st.encode_raw(text, is_query)?;
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 let k = if let Some(ref proj) = st.projector {
-                    proj.project_key(&raw)
+                    if st.d_k == proj.d_k {
+                        proj.project_key(&raw)
+                    } else if st.d_k == proj.raw_dim {
+                        proj.center_raw_key(&raw)
+                    } else {
+                        let mut out = raw[..st.d_k.min(raw.len())].to_vec();
+                        out.resize(st.d_k, 0.0);
+                        l2_normalize_inplace(&mut out);
+                        out
+                    }
                 } else {
                     let mut out = raw[..st.d_k.min(raw.len())].to_vec();
                     out.resize(st.d_k, 0.0);
@@ -184,7 +198,16 @@ impl NativeEncoder {
                 let ids = st.tokenizer.encode_xlmr(&prefixed, st.max_length);
                 let raw = st.encode_raw_ids(&ids)?;
                 let k = if let Some(ref proj) = st.projector {
-                    proj.project_key(&raw)
+                    if st.d_k == proj.d_k {
+                        proj.project_key(&raw)
+                    } else if st.d_k == proj.raw_dim {
+                        proj.center_raw_key(&raw)
+                    } else {
+                        let mut out = raw[..st.d_k.min(raw.len())].to_vec();
+                        out.resize(st.d_k, 0.0);
+                        l2_normalize_inplace(&mut out);
+                        out
+                    }
                 } else {
                     raw[..st.d_k.min(raw.len())].to_vec()
                 };

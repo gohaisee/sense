@@ -84,6 +84,7 @@ impl TestServer {
             workers: 8,
             sync_wal_on_write: false,
             online_adapt: false,
+            min_score: None,
         };
         let svc = Arc::new(SenseService::new(&cfg, None, NativeEncoder::byo(128)).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -273,7 +274,7 @@ fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
 
     let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
     assert_eq!(c_valid, 200);
-    assert!(body.contains("\"version\":\"1.1.0\""));
+    assert!(body.contains("\"version\":\"1.1.1\""));
 }
 
 #[test]
@@ -580,4 +581,77 @@ fn test_11_http_payload_over_2mib_413_and_malformed_400() {
     bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
     let (c400_utf8, _) = http_raw(srv.port, &bad_utf8);
     assert_eq!(c400_utf8, 400);
+}
+
+#[test]
+fn test_12_byo_dim_mismatch_error_and_min_score_abstain_and_evicted_ids() {
+    // 1. Strict BYO dimension validation (no silent fallback to lexical_hash_vec!)
+    let enc128 = NativeEncoder::byo(128);
+    let err128 = enc128
+        .encode_or_byo("hello", false, Some(&vec![0.1f32; 64]))
+        .unwrap_err();
+    assert!(
+        err128.contains("vector dim mismatch: got 64, expected 128"),
+        "unexpected dim mismatch err: {err128}"
+    );
+    let enc384 = NativeEncoder::byo(384);
+    let err384 = enc384
+        .encode_or_byo("hello", true, Some(&vec![0.1f32; 128]))
+        .unwrap_err();
+    assert!(
+        err384.contains("vector dim mismatch: got 128, expected 384"),
+        "unexpected dim mismatch err: {err384}"
+    );
+
+    // 2. HTTP /v1/write rejects wrong key_vec dim with 400, and exposes evicted_fact_ids + dense_score + min_score ABSTAIN.
+    let srv = TestServer::start("v111_http", None, 16);
+    let bad_vec_body = r#"{"namespace":"dm","fact_id":"bad","text":"hi","key_vec":[1.0,0.0,0.0]}"#;
+    let (c_bad, b_bad) = http_req(srv.port, "POST", "/v1/write", Some(bad_vec_body), None);
+    assert_eq!(c_bad, 400, "wrong key_vec dim must return 400, got {c_bad}: {b_bad}");
+    assert!(b_bad.contains("vector dim mismatch"));
+
+    let mut e0 = vec![0.0f64; 128];
+    e0[0] = 1.0;
+    let mut weak_q = vec![0.0f64; 128];
+    weak_q[0] = 0.25;
+    weak_q[1] = (1.0f64 - 0.25 * 0.25).sqrt();
+
+    let w_params = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("ms_ns".into())),
+        ("fact_id".into(), JsonVal::Str("f_ms".into())),
+        ("text".into(), JsonVal::Str("Postgres uses port 5432 in production.".into())),
+        ("key_vec".into(), JsonVal::Arr(e0.iter().map(|&x| JsonVal::Num(x)).collect())),
+    ]);
+    let w_res = srv.service.op_write(&w_params).unwrap();
+    assert!(w_res.obj_get("evicted_fact_ids").is_some());
+    assert!(w_res.obj_get("downgraded_fact_ids").is_some());
+
+    // Without min_score: returns hit with honest dense_score (~0.25)
+    let q_no_min = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("ms_ns".into())),
+        ("query".into(), JsonVal::Str("unrelated banana recipe".into())),
+        ("query_vec".into(), JsonVal::Arr(weak_q.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+    ]);
+    let r1 = srv.service.op_query(&q_no_min).unwrap();
+    assert_eq!(r1.obj_get("status").and_then(JsonVal::as_str), Some("LOCK_HIT"));
+    let ds = r1
+        .obj_get("best_hit")
+        .and_then(|h| h.obj_get("dense_score"))
+        .and_then(JsonVal::as_f64)
+        .unwrap();
+    assert!(ds > 0.18 && ds < 0.35, "expected honest dense_score ~0.25, got {ds}");
+
+    // With min_score = 0.42: returns clean ABSTAIN, best_hit: null, hits: []
+    let q_min = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("ms_ns".into())),
+        ("query".into(), JsonVal::Str("unrelated banana recipe".into())),
+        ("query_vec".into(), JsonVal::Arr(weak_q.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+        ("min_score".into(), JsonVal::Num(0.42)),
+    ]);
+    let r2 = srv.service.op_query(&q_min).unwrap();
+    assert_eq!(r2.obj_get("status").and_then(JsonVal::as_str), Some("ABSTAIN"));
+    assert!(matches!(r2.obj_get("best_hit"), Some(JsonVal::Null)));
+    assert_eq!(r2.obj_get("hits").and_then(JsonVal::as_arr).map(<[_]>::len), Some(0));
 }

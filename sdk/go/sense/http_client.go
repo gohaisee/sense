@@ -80,6 +80,8 @@ type WriteResponse struct {
 	PtrCount             int      `json:"ptr_count"`
 	SupersededFactIDs    []string `json:"superseded_fact_ids"`
 	ContradictionFactIDs []string `json:"contradiction_fact_ids"`
+	EvictedFactIDs       []string `json:"evicted_fact_ids,omitempty"`
+	DowngradedFactIDs    []string `json:"downgraded_fact_ids,omitempty"`
 	Tags                 []string `json:"tags"`
 	Step                 uint64   `json:"step"`
 	WriteUs              float64  `json:"write_us"`
@@ -108,6 +110,7 @@ type QueryRequest struct {
 	AsOf           *uint64   `json:"as_of,omitempty"`
 	IncludeHistory bool      `json:"include_history,omitempty"`
 	TopK           int       `json:"top_k,omitempty"`
+	MinScore       *float64  `json:"min_score,omitempty"`
 }
 
 // HTTPQueryHit represents a resolved LOCK or PTR hit from `/v1/query`.
@@ -117,6 +120,8 @@ type HTTPQueryHit struct {
 	Mode         string   `json:"mode"`
 	Text         *string  `json:"text"`
 	Score        float64  `json:"score"`
+	DenseScore   float64  `json:"dense_score"`
+	LexicalScore float64  `json:"lexical_score"`
 	Refetched    bool     `json:"refetched"`
 	RefetchCost  float64  `json:"refetch_cost"`
 	SourceRef    string   `json:"source_ref"`

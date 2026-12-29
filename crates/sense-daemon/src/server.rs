@@ -2,7 +2,7 @@
 //!
 //! Strictly `#![deny(unsafe_code)]`, zero external dependencies, zero `.unwrap()`/`.expect()`/`panic!()`.
 //!
-//! Hardened v1.1.0 architecture:
+//! Hardened v1.1.1 architecture:
 //! - Zero-busy-wait POSIX `poll()` multiplexing on Unix listener, TCP listener, and parked idle
 //!   HTTP Keep-Alive sockets (<= 0.1% idle CPU).
 //! - Isolated Unix worker pool + HTTP worker pool so HTTP load can never starve local `mcp`/`hook`.
@@ -43,7 +43,7 @@ use crate::ort_ffi::{
     poll_fds, shutdown_requested,
 };
 
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "1.1.1";
 
 const MAX_UNIX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_REQ_LINE_BYTES: usize = 8 * 1024;
@@ -67,6 +67,7 @@ pub struct DaemonConfig {
     pub workers: usize,
     pub sync_wal_on_write: bool,
     pub online_adapt: bool,
+    pub min_score: Option<f32>,
 }
 
 pub struct SenseService {
@@ -74,6 +75,7 @@ pub struct SenseService {
     pub encoder: NativeEncoder,
     pub api_key: Option<String>,
     pub d_k: usize,
+    pub min_score: Option<f32>,
 }
 
 impl SenseService {
@@ -93,6 +95,7 @@ impl SenseService {
             max_hot_namespaces: cfg.max_hot_namespaces,
             sync_wal_on_write: cfg.sync_wal_on_write,
             online,
+            ..TenantManagerConfig::default()
         };
         let manager = TenantManager::open(mgr_cfg, controller)?;
         Ok(Self {
@@ -100,6 +103,7 @@ impl SenseService {
             encoder,
             api_key: cfg.api_key.clone(),
             d_k: cfg.d_k,
+            min_score: cfg.min_score,
         })
     }
 
@@ -209,6 +213,14 @@ impl SenseService {
                 JsonVal::Arr(out.contradiction_fact_ids.into_iter().map(JsonVal::Str).collect()),
             ),
             (
+                "evicted_fact_ids".into(),
+                JsonVal::Arr(out.evicted_fact_ids.into_iter().map(JsonVal::Str).collect()),
+            ),
+            (
+                "downgraded_fact_ids".into(),
+                JsonVal::Arr(out.downgraded_fact_ids.into_iter().map(JsonVal::Str).collect()),
+            ),
+            (
                 "tags".into(),
                 JsonVal::Arr(out.tags.into_iter().map(JsonVal::Str).collect()),
             ),
@@ -280,6 +292,12 @@ impl SenseService {
             .and_then(JsonVal::as_i64)
             .unwrap_or(5)
             .clamp(1, 64) as usize;
+        let min_score = params
+            .obj_get("min_score")
+            .and_then(JsonVal::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .or(self.min_score);
 
         let supplied_qvec = params.obj_get("query_vec").and_then(JsonVal::as_f32_vec);
         let (q_vec, _, enc_ms) =
@@ -305,6 +323,7 @@ impl SenseService {
                 as_of,
                 include_history,
                 enable_graph_hop,
+                min_score,
             )?;
             tot_q_us += qus;
             for h in hits {
@@ -1686,6 +1705,8 @@ fn hit_to_json(h: &ResolvedHit) -> JsonVal {
             },
         ),
         ("score".into(), JsonVal::Num(round5(f64::from(h.score)))),
+        ("dense_score".into(), JsonVal::Num(round5(f64::from(h.dense_score)))),
+        ("lexical_score".into(), JsonVal::Num(round5(f64::from(h.lexical_score)))),
         ("refetched".into(), JsonVal::Bool(h.refetched)),
         ("refetch_cost".into(), JsonVal::Num(round4(f64::from(h.refetch_cost)))),
         ("source_ref".into(), JsonVal::Str(h.source_ref.clone())),

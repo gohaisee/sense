@@ -55,6 +55,8 @@ export interface WriteResponse {
   ptr_count: number;
   superseded_fact_ids: string[];
   contradiction_fact_ids: string[];
+  evicted_fact_ids?: string[];
+  downgraded_fact_ids?: string[];
   tags: string[];
   step: number;
   write_us: number;
@@ -81,6 +83,7 @@ export interface QueryRequest {
   as_of?: number;
   include_history?: boolean;
   top_k?: number;
+  min_score?: number;
 }
 
 export interface QueryHit {
@@ -89,6 +92,8 @@ export interface QueryHit {
   mode: "LOCK" | "PTR";
   text: string | null;
   score: number;
+  dense_score: number;
+  lexical_score: number;
   refetched: boolean;
   refetch_cost: number;
   source_ref: string;
