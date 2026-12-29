@@ -1161,7 +1161,16 @@ impl SenseCoreEngine {
         self.cur_pressure = self.config.gate.pressure(fill_ratio, self.total_writes, self.cap_lock);
         let (t_irrev, t_rec) = self.config.gate.effective_thresholds(self.cur_pressure);
         let is_irrev = source_type == SourceType::Irreversible || !lam.is_finite() || lam >= 1.0;
-        let thresh = if is_irrev { t_irrev } else { t_rec };
+        let explicit_irrev_free_budget = source_type == SourceType::Irreversible
+            && self.cur_pressure == 0.0
+            && self.used_bytes.saturating_add(self.lock_bytes) <= self.config.budget_bytes;
+        let thresh = if explicit_irrev_free_budget {
+            0.0
+        } else if is_irrev {
+            t_irrev
+        } else {
+            t_rec
+        };
 
         if p_reuse < thresh {
             if let Some(online) = self.online.as_mut() {

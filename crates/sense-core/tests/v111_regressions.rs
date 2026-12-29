@@ -322,11 +322,11 @@ fn test_block3_center_raw_key_384_and_online_ghost_hit_384() {
     let (dec, _) = eng.write(
         "ghost_384".into(),
         1,
-        SourceType::Irreversible,
-        f32::INFINITY,
+        SourceType::Cheap,
+        0.08,
         &k384,
         &ctrl_feat,
-        "Important 384d invariant".into(),
+        "Important 384d recoverable item".into(),
         "test://384".into(),
     );
     assert_eq!(dec, WriteDecision::Evict);
@@ -343,22 +343,22 @@ fn test_block3_center_raw_key_384_and_online_ghost_hit_384() {
     let (dec2, _) = eng.write(
         "ghost_384_b1".into(),
         3,
-        SourceType::Irreversible,
-        f32::INFINITY,
+        SourceType::Cheap,
+        0.08,
         &k384_b,
         &ctrl_feat,
-        "Second 384d invariant".into(),
+        "Second 384d recoverable item".into(),
         "test://384".into(),
     );
     assert_eq!(dec2, WriteDecision::Evict);
     let _ = eng.write(
         "ghost_384_b2".into(),
         4,
-        SourceType::Irreversible,
-        f32::INFINITY,
+        SourceType::Cheap,
+        0.08,
         &k384_b,
         &ctrl_feat,
-        "Second 384d invariant repeated".into(),
+        "Second 384d recoverable item repeated".into(),
         "test://384".into(),
     );
     assert!(
@@ -491,4 +491,100 @@ fn test_block4_russian_stopwords_char_len_and_adaptive_prose_bm25() {
         0.8,
     );
     assert_eq!(xhits[0].fact_id, "ru_01");
+}
+
+#[test]
+fn test_v112_explicit_irreversible_never_evicted_on_free_budget_while_cheap_noise_evicted() {
+    let dir = tmp_dir("irrev_free_budget");
+    // Build a low-scoring controller (p_reuse < 0.15 < tau_noise_floor=0.20) to simulate an
+    // out-of-distribution rule that previously got silently EVICTed on empty memory.
+    let mut low_ctrl = TernaryController::new_byo_prior();
+    low_ctrl.b2 = -4.0; // forces p_reuse < 0.10 < tau_noise_floor (0.20)
+    let p_check = low_ctrl.predict(&[0.0f32; 80]);
+    assert!(p_check < 0.20, "expected low prior p_reuse < 0.20, got {p_check}");
+
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 8192,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, Some(low_ctrl)).unwrap();
+
+    let irrev_rules = [
+        ("ir_1", "Лимит возврата без апрува 100 USD."),
+        ("ir_2", "Политика счета: удалять записи физически запрещено, только purged_at."),
+        ("ir_3", "Always require Idempotency-Key on POST /v1/charge."),
+        ("ir_4", "Релиз в пятницу после 16:00 запрещен."),
+        ("ir_5", "Keep P99 latency below 40 ms on checkout."),
+        ("ir_6", "Максимальный размер батча очередей 64 сообщения."),
+        ("ir_7", "Never expose internal stack traces in public API JSON."),
+        ("ir_8", "Квота токенов на одного тенанта равна 32 KB строго."),
+    ];
+
+    for (i, (fid, txt)) in irrev_rules.iter().enumerate() {
+        let v = unit_vec(128, 10 + i);
+        let out = mgr
+            .write(
+                Some("v112_ns"),
+                (*fid).to_string(),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &v,
+                None,
+                None,
+                (*txt).to_string(),
+                "rule://policy".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            out.decision,
+            WriteDecision::Lock,
+            "explicit Irreversible rule {fid} must LOCK on free budget even when p_reuse={:.3}",
+            out.controller_score
+        );
+    }
+
+    // 20 low-score Cheap noisy logs must STILL be evicted by tau_noise_floor=0.20!
+    let mut cheap_evicted = 0usize;
+    for i in 0..20usize {
+        let out = mgr
+            .write(
+                Some("v112_ns"),
+                format!("noise_{i:02}"),
+                SourceType::Cheap,
+                0.08,
+                &unit_vec(128, 100 + i),
+                None,
+                None,
+                format!("DEBUG heartbeat ok worker={i} status=200"),
+                "log://ci".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        if out.decision == WriteDecision::Evict {
+            cheap_evicted += 1;
+        }
+    }
+    assert_eq!(cheap_evicted, 20, "all 20 low-score Cheap logs must still be evicted");
+
+    // Verify 8/8 Irreversible rules are 100% retrievable!
+    for (i, (fid, txt)) in irrev_rules.iter().enumerate() {
+        let v = unit_vec(128, 10 + i);
+        let (hits, _) = mgr
+            .query_one("v112_ns", &v, txt, 5, true, None, false, false, None)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_id == *fid),
+            "Irreversible rule {fid} missing from query hits"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }
