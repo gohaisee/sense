@@ -274,7 +274,7 @@ fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
 
     let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
     assert_eq!(c_valid, 200);
-    assert!(body.contains("\"version\":\"1.1.3\""));
+    assert!(body.contains("\"version\":\"1.1.4\""));
 }
 
 #[test]
@@ -1107,4 +1107,71 @@ fn test_17_v113_cli_help_unknown_flags_and_hook_state_dir() {
         stdout2.contains("INVARIANT_HOOK_99"),
         "hook session-start --state-dir missed invariant: {stdout2}"
     );
+}
+
+#[test]
+fn test_18_v114_http_two_hop_existing_low_dense_survives_min_score() {
+    let srv = TestServer::start("v114_http_2hop", None, 16);
+
+    let mut e0 = vec![0.0f64; 128];
+    e0[0] = 1.0;
+    let make_corr = |c: f64, axis: usize| -> Vec<f64> {
+        let mut v = vec![0.0f64; 128];
+        v[0] = c;
+        v[axis] = (1.0f64 - c * c).sqrt();
+        v
+    };
+
+    let write_vec = |fid: &str, txt: &str, vec: &[f64]| {
+        let w = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("hop14".into())),
+            ("fact_id".into(), JsonVal::Str(fid.into())),
+            ("text".into(), JsonVal::Str(txt.into())),
+            ("key_vec".into(), JsonVal::Arr(vec.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ]);
+        assert_eq!(http_req(srv.port, "POST", "/v1/write", Some(&w.to_json_string()), None).0, 200);
+    };
+
+    write_vec("hop1", "Service svc-orders publishes checkout jobs to queue rmq_settle_v4.", &e0);
+    write_vec("dist_w0", "Unrelated telemetry note alpha_0.", &make_corr(0.23, 2));
+    write_vec("dist_w1", "Unrelated telemetry note alpha_1.", &make_corr(0.22, 3));
+    write_vec("hop2", "Queue rmq_settle_v4 retries SQLSTATE 40001 with exponential backoff.", &make_corr(0.21, 5));
+    for i in 0..10usize {
+        let mut vi = vec![0.0f64; 128];
+        vi[10 + i] = 1.0;
+        write_vec(&format!("orth_{i}"), &format!("Routine cluster telemetry beta_{i}."), &vi);
+    }
+
+    let q_hop = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop14".into())),
+        ("query".into(), JsonVal::Str("What retry policy applies to svc-orders?".into())),
+        ("query_vec".into(), JsonVal::Arr(e0.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+        ("min_score".into(), JsonVal::Num(0.25)),
+        ("top_k".into(), JsonVal::Int(5)),
+    ]);
+    let (qc, qb) = http_req(srv.port, "POST", "/v1/query", Some(&q_hop.to_json_string()), None);
+    assert_eq!(qc, 200);
+    let qj = parse_json(&qb).unwrap();
+    let hits = qj.obj_get("hits").and_then(JsonVal::as_arr).unwrap();
+    assert!(hits.len() >= 2, "expected hop1 + hop2, got {qb}");
+    assert_eq!(hits[0].obj_get("fact_id").and_then(JsonVal::as_str), Some("hop1"));
+    assert_eq!(hits[0].obj_get("via_2hop").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(hits[1].obj_get("fact_id").and_then(JsonVal::as_str), Some("hop2"));
+    assert_eq!(hits[1].obj_get("via_2hop").and_then(JsonVal::as_bool), Some(true));
+    let hop2_ds = hits[1].obj_get("dense_score").and_then(JsonVal::as_f64).unwrap();
+    assert!(hop2_ds < 0.25, "expected hop2 dense_score < 0.25, got {hop2_ds}");
+
+    let mut e40 = vec![0.0f64; 128];
+    e40[40] = 1.0;
+    let q_abs = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop14".into())),
+        ("query".into(), JsonVal::Str("Как приготовить борщ?".into())),
+        ("query_vec".into(), JsonVal::Arr(e40.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+        ("min_score".into(), JsonVal::Num(0.25)),
+    ]);
+    let (ac, ab) = http_req(srv.port, "POST", "/v1/query", Some(&q_abs.to_json_string()), None);
+    assert_eq!(ac, 200);
+    assert!(ab.contains("\"status\":\"ABSTAIN\""), "expected ABSTAIN, got {ab}");
 }

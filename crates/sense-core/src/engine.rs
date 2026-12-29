@@ -1801,8 +1801,11 @@ impl SenseCoreEngine {
             let norm_h = (h_sc / max_hop).clamp(0.0, 1.0);
             let bridge_score = (top1_score * graph_boost * norm_h).min(cap_score);
 
-            if let Some(existing) = hits.iter_mut().find(|x| x.fact_id == *fid) {
+            if let Some((pos, existing)) = hits.iter_mut().enumerate().find(|(_, x)| x.fact_id == *fid) {
                 existing.score = (existing.score + 0.25 * bridge_score).min(cap_score.max(existing.score));
+                if pos > 0 && bridge_score > 0.0 && existing.lexical_score < 4.0 {
+                    existing.via_2hop = true;
+                }
                 continue;
             }
             match sr.mode {

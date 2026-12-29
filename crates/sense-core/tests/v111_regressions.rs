@@ -1056,3 +1056,163 @@ fn test_v113_p2_10_twin_rules_zero_false_supersede_in_engine_and_compactor() {
         "real update of same entity 'plus' must supersede in compactor"
     );
 }
+
+#[test]
+fn test_v114_two_hop_existing_low_dense_hit_survives_min_score() {
+    let dir = tmp_dir("v114_2hop_existing");
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 16384,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, None).unwrap();
+
+    // 14-fact corpus: hop2 has weak cosine (~0.21 < 0.25) so it ALREADY enters primary 1-hop top_k=5
+    // at rank #4 (behind hop1 + 2 mid-scoring distractors), with lexical_score == 0.0.
+    // 2-hop graph boost promotes it to #2 and MUST mark via_2hop=true so min_score=0.25 preserves it!
+    let mut e0 = vec![0.0f32; 128];
+    e0[0] = 1.0;
+
+    let make_corr = |c: f32, axis: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; 128];
+        v[0] = c;
+        v[axis] = (1.0f32 - c * c).sqrt();
+        v
+    };
+
+    mgr.write(
+        Some("ns14"),
+        "hop1".into(),
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &e0,
+        None,
+        None,
+        "Service svc-orders publishes checkout jobs to queue rmq_settle_v4.".into(),
+        "doc://hop1".into(),
+        false,
+        None,
+    )
+    .unwrap();
+    // 2 distractors with slightly higher weak cosine (0.23, 0.22) so hop2 (0.21) starts at rank #4
+    for (idx, cos) in [(0usize, 0.23f32), (1usize, 0.22f32)] {
+        let v = make_corr(cos, 2 + idx);
+        mgr.write(
+            Some("ns14"),
+            format!("weak_dist_{idx}"),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &v,
+            None,
+            None,
+            format!("Unrelated telemetry dashboard layout note alpha_{idx}."),
+            "doc://dist".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let hop2_vec = make_corr(0.21, 5);
+    mgr.write(
+        Some("ns14"),
+        "hop2".into(),
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &hop2_vec,
+        None,
+        None,
+        "Queue rmq_settle_v4 retries SQLSTATE 40001 with exponential backoff.".into(),
+        "doc://hop2".into(),
+        false,
+        None,
+    )
+    .unwrap();
+    // 10 orthogonal distractors (total = 14 facts)
+    for i in 0..10usize {
+        let mut vi = vec![0.0f32; 128];
+        vi[10 + i] = 1.0;
+        mgr.write(
+            Some("ns14"),
+            format!("orth_{i}"),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &vi,
+            None,
+            None,
+            format!("Routine deployment note beta_{i} for cluster monitoring."),
+            "doc://orth".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    }
+
+    // Verify hop2 really enters primary 1-hop top_k=5 without graph hop (at rank #4, dense < 0.25)
+    let (hits_no_graph, _) = mgr
+        .query_one(
+            "ns14",
+            &e0,
+            "What retry policy applies to svc-orders?",
+            5,
+            true,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let hop2_no_graph = hits_no_graph
+        .iter()
+        .position(|h| h.fact_id == "hop2")
+        .expect("hop2 must enter primary 1-hop top_k=5 to reproduce existing-hit branch");
+    assert!(hop2_no_graph >= 2, "expected hop2 at rank #3-#5, got #{}", hop2_no_graph + 1);
+    assert!(hits_no_graph[hop2_no_graph].dense_score < 0.25);
+
+    // With 2-hop enabled AND min_score=0.25: BOTH hop1 (#1, via_2hop=false) and hop2 (#2, via_2hop=true) return!
+    let (hits, _) = mgr
+        .query_one(
+            "ns14",
+            &e0,
+            "What retry policy applies to svc-orders?",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.25),
+        )
+        .unwrap();
+    assert!(hits.len() >= 2, "expected hop1 + hop2, got {hits:?}");
+    assert_eq!(hits[0].fact_id, "hop1");
+    assert!(!hits[0].via_2hop, "rank #1 anchor must keep via_2hop=false");
+    let h2 = hits.iter().find(|h| h.fact_id == "hop2");
+    assert!(
+        h2.is_some_and(|h| h.via_2hop && h.dense_score < 0.25),
+        "existing low-dense 2-hop hit must survive min_score=0.25 with via_2hop=true, got {hits:?}"
+    );
+    assert_eq!(hits[1].fact_id, "hop2", "2-hop boost must promote hop2 to rank #2");
+
+    // Unrelated query still returns ABSTAIN (empty)
+    let mut e40 = vec![0.0f32; 128];
+    e40[40] = 1.0;
+    let (abstain, _) = mgr
+        .query_one(
+            "ns14",
+            &e40,
+            "Как приготовить классический красный борщ?",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.25),
+        )
+        .unwrap();
+    assert!(abstain.is_empty(), "unrelated query must ABSTAIN, got {abstain:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
