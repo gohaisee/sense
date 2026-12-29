@@ -23,7 +23,8 @@ Everything runs in pure safe Rust (`#![deny(unsafe_code)]`, zero `.unwrap()`/`.e
 - **Sub-millisecond context compactor (`compactor.rs`, `sense_compact()`):** applies the same 3-mode recoverability model (`KEEP_VERBATIM` / `POINTERIZE` / `DROP`) + `ChangeGuard` directly to long conversation histories in 0.73 ms p50 ($0 tokens).
 - **Crash-safe WAL + Hot/Cold multi-tenant storage (`wal.rs`, `storage.rs`):** self-contained `SWAL v1` append-only WAL with per-record FNV-1a checksums, `OP_JOURNAL_WRITE` journaling + idempotent replay for 100% `SIGKILL` durability on irreversible writes, background auto-compaction, TOCTOU-safe eviction rescue (`dir.evicting`), and 256-way sharded `SSNP` snapshots (10,000 namespaces in 87.6 MB RSS and 17,452 QPS).
 - **Opt-in online 1.58-bit self-adaptation (`online.rs`, `--online-adapt`):** closed-loop Ghost-Counterfactual Straight-Through Estimator (STE) that updates the 559-byte ternary weights directly on CPU in 3.17 us/step (0 GPU, 0 LLM, bit-exact zero leakage). Off by default so stationary batch workloads pay 0 extra RAM and 0.00% regression; enable with `--online-adapt` for streaming regime-shift, domain-shift, or noisy-burst workloads.
-- **Native Rust ONNX & BYO-vector modes (`tokenizer.rs`, `ort_ffi.rs`, `encoder.rs`, `sproj.rs`):** Pure-Rust SentencePiece Unigram Viterbi + Darts normalizer + read-only `mmap` quantized word embeddings (`word_emb_u8.bin`) + dynamic `dlopen` ORT C-API v17 (`cos = 1.000000` parity with Python), or `--encoder-mode byo` (2.64 MB RSS) when callers supply their own vectors. Pass `--d-k 384` to trade per-slot RAM for full centered 384D E5 precision without retraining `.sbit`/`.sproj` weights, and `--min-score 0.42` (or per-query `min_score`) to return clean `ABSTAIN` on out-of-memory questions while keeping exact-ID hits intact.
+- **Native Rust ONNX & BYO-vector modes (`tokenizer.rs`, `ort_ffi.rs`, `encoder.rs`, `sproj.rs`):** Pure-Rust SentencePiece Unigram Viterbi + Darts normalizer + read-only `mmap` quantized word embeddings (`word_emb_u8.bin`) + dynamic `dlopen` ORT C-API v17 (`cos = 1.000000` parity with Python), or `--encoder-mode byo` (2.64 MB RSS) when callers supply their own vectors. Pass `--d-k 384` to trade per-slot RAM for full centered 384D E5 precision without retraining `.sbit`/`.sproj` weights, and `--min-score` (or per-query `min_score`) to return clean `ABSTAIN` on out-of-memory questions based on raw `dense_score`.
+  - Practical `--min-score` calibration for centered `multilingual-e5-small` (`--d-k 384`): use `~0.25` for broad recall on paraphrased queries, or `~0.38-0.42` for strict domain-adjacent `ABSTAIN`. Exact IDs and ticket keys with `lexical_score > 0` (`>= 4.0`) still pass `min_score` filtering.
 - **Scope note:** `sense` focuses on bounded per-namespace semantic/bi-temporal memory. File/Git freshness tracking and cross-window agent coherence live in the companion project [`sense-mesh`](https://github.com/gohaisee/sense-mesh).
 
 ## Repository layout
@@ -237,7 +238,7 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   year      = {2026},
   month     = dec,
   publisher = {Zenodo},
-  version   = {1.1.1},
+  version   = {1.1.2},
   doi       = {10.5281/zenodo.25616830},
   url       = {https://doi.org/10.5281/zenodo.25616830}
 }
