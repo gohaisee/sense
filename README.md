@@ -238,7 +238,7 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   year      = {2026},
   month     = dec,
   publisher = {Zenodo},
-  version   = {1.1.3},
+  version   = {1.1.4},
   doi       = {10.5281/zenodo.25616830},
   url       = {https://doi.org/10.5281/zenodo.25616830}
 }
