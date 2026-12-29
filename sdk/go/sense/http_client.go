@@ -174,6 +174,7 @@ type HTTPCompactedTurn struct {
 	OutTokens    int     `json:"out_tokens"`
 	SourceRef    string  `json:"source_ref"`
 	SupersededBy *string `json:"superseded_by"`
+	Truncated    bool    `json:"truncated,omitempty"`
 }
 
 // HTTPCompactResponse mirrors `POST /v1/compact`.

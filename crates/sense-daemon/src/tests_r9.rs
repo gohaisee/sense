@@ -274,7 +274,7 @@ fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
 
     let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
     assert_eq!(c_valid, 200);
-    assert!(body.contains("\"version\":\"1.1.4\""));
+    assert!(body.contains("\"version\":\"1.1.5\""));
 }
 
 #[test]
@@ -1174,4 +1174,56 @@ fn test_18_v114_http_two_hop_existing_low_dense_survives_min_score() {
     let (ac, ab) = http_req(srv.port, "POST", "/v1/query", Some(&q_abs.to_json_string()), None);
     assert_eq!(ac, 200);
     assert!(ab.contains("\"status\":\"ABSTAIN\""), "expected ABSTAIN, got {ab}");
+}
+
+#[test]
+fn test_19_v115_http_compact_exposes_truncated_flag_and_word_boundary() {
+    let srv = TestServer::start("v115_compact_trunc", None, 16);
+    let long_ru = "Обязательное правило биллинга: списание за быструю проверку, сохранение отчета и отправку уведомления клиенту выполняется строго транзакционно через очередь расчетов с обязательным ключом идемпотентности и повторной доставкой не более трех раз при временной ошибке базы данных и проверкой подписи каждого сообщения в сервисе обработки заказов.";
+    let body = JsonVal::Obj(vec![
+        (
+            "turns".into(),
+            JsonVal::Arr(vec![
+                JsonVal::Obj(vec![
+                    ("turn_id".into(), JsonVal::Str("short_1".into())),
+                    ("role".into(), JsonVal::Str("user".into())),
+                    ("kind".into(), JsonVal::Str("constraint".into())),
+                    ("text".into(), JsonVal::Str("Таймаут 5 секунд.".into())),
+                    ("lam".into(), JsonVal::Str("inf".into())),
+                ]),
+                JsonVal::Obj(vec![
+                    ("turn_id".into(), JsonVal::Str("long_1".into())),
+                    ("role".into(), JsonVal::Str("user".into())),
+                    ("kind".into(), JsonVal::Str("constraint".into())),
+                    ("text".into(), JsonVal::Str(long_ru.into())),
+                    ("lam".into(), JsonVal::Str("inf".into())),
+                ]),
+            ]),
+        ),
+        ("target_token_budget".into(), JsonVal::Int(64)),
+        ("keep_recent_turns".into(), JsonVal::Int(0)),
+        ("enable_change_guard".into(), JsonVal::Bool(false)),
+        ("enable_pointerize".into(), JsonVal::Bool(false)),
+    ]);
+    let (code, resp) = http_req(srv.port, "POST", "/v1/compact", Some(&body.to_json_string()), None);
+    assert_eq!(code, 200, "compact failed: {resp}");
+    let parsed = parse_json(&resp).unwrap();
+    let turns = parsed.obj_get("turns").and_then(JsonVal::as_arr).unwrap();
+    let t_short = turns
+        .iter()
+        .find(|t| t.obj_get("turn_id").and_then(JsonVal::as_str) == Some("short_1"))
+        .unwrap();
+    let t_long = turns
+        .iter()
+        .find(|t| t.obj_get("turn_id").and_then(JsonVal::as_str) == Some("long_1"))
+        .unwrap();
+    assert_eq!(t_short.obj_get("truncated").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(t_long.obj_get("truncated").and_then(JsonVal::as_bool), Some(true));
+    assert!(
+        t_long
+            .obj_get("text")
+            .and_then(JsonVal::as_str)
+            .is_some_and(|s| s.ends_with("...")),
+        "expected '...' suffix in HTTP compact response: {resp}"
+    );
 }

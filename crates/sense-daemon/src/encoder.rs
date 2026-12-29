@@ -289,7 +289,58 @@ pub fn lexical_hash_vec(text: &str, d_k: usize) -> Vec<f32> {
     v
 }
 
-pub fn resolve_ort_lib(override_path: Option<&Path>, model_dir: &Path) -> Result<PathBuf, String> {
+#[cfg(not(target_os = "macos"))]
+const LINUX_SYSTEM_LIB_DIRS: &[&str] = &[
+    "/usr/lib",
+    "/usr/local/lib",
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+];
+
+fn find_ort_in_dir(dir: &Path, prefer_macos: bool) -> Option<PathBuf> {
+    let exact_names: &[&str] = if prefer_macos {
+        &["libonnxruntime.dylib", "libonnxruntime.1.dylib"]
+    } else {
+        &["libonnxruntime.so", "libonnxruntime.so.1"]
+    };
+    for name in exact_names {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let mut versioned: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                let matched = if prefer_macos {
+                    fname.starts_with("libonnxruntime.") && fname.ends_with(".dylib")
+                } else {
+                    fname.starts_with("libonnxruntime.so.1")
+                        || (fname.starts_with("libonnxruntime.so.") && fname.len() > "libonnxruntime.so.".len())
+                };
+                if matched {
+                    versioned.push((fname.to_string(), p));
+                }
+            }
+        }
+    }
+    versioned.sort_by(|a, b| b.0.cmp(&a.0));
+    versioned.into_iter().next().map(|(_, p)| p)
+}
+
+pub fn resolve_ort_lib_with_search(
+    override_path: Option<&Path>,
+    model_dir: &Path,
+    ld_library_path: Option<&str>,
+    system_dirs: &[&Path],
+    prefer_macos: bool,
+) -> Result<PathBuf, String> {
     if let Some(p) = override_path
         && p.exists()
     {
@@ -302,7 +353,7 @@ pub fn resolve_ort_lib(override_path: Option<&Path>, model_dir: &Path) -> Result
         }
     }
 
-    // Search relative to model_dir and current_exe for bundled `libonnxruntime*.dylib` / `.so`
+    // Search relative to model_dir and current_exe for bundled `libonnxruntime*.dylib` / `.so*`
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut cur: Option<&Path> = Some(model_dir);
     while let Some(d) = cur {
@@ -318,14 +369,10 @@ pub fn resolve_ort_lib(override_path: Option<&Path>, model_dir: &Path) -> Result
     }
 
     for r in &roots {
-        // Direct sibling `libonnxruntime.dylib`
-        for name in ["libonnxruntime.dylib", "libonnxruntime.so"] {
-            let cand = r.join(name);
-            if cand.exists() {
-                return Ok(cand);
-            }
+        if let Some(found) = find_ort_in_dir(r, prefer_macos) {
+            return Ok(found);
         }
-        // Check `.venv/lib/python3.*/site-packages/onnxruntime/capi/libonnxruntime*.dylib`
+        // Check `.venv/lib/python3.*/site-packages/onnxruntime/capi/libonnxruntime*`
         let venv_lib = r.join(".venv/lib");
         if let Ok(py_dirs) = fs::read_dir(&venv_lib) {
             for py in py_dirs.flatten() {
@@ -345,13 +392,94 @@ pub fn resolve_ort_lib(override_path: Option<&Path>, model_dir: &Path) -> Result
         }
     }
 
+    // Search LD_LIBRARY_PATH entries and standard system library directories (for Linux distros/WSL)
+    if let Some(ld_raw) = ld_library_path {
+        for part in ld_raw.split(':').filter(|s| !s.is_empty()) {
+            if let Some(found) = find_ort_in_dir(Path::new(part), prefer_macos) {
+                return Ok(found);
+            }
+        }
+    }
+    for sdir in system_dirs {
+        if let Some(found) = find_ort_in_dir(sdir, prefer_macos) {
+            return Ok(found);
+        }
+    }
+
     // Fallback to OS dynamic linker search path
+    if prefer_macos {
+        Ok(PathBuf::from("libonnxruntime.dylib"))
+    } else {
+        Ok(PathBuf::from("libonnxruntime.so"))
+    }
+}
+
+pub fn resolve_ort_lib(override_path: Option<&Path>, model_dir: &Path) -> Result<PathBuf, String> {
+    let ld_env = std::env::var("LD_LIBRARY_PATH").ok();
     #[cfg(target_os = "macos")]
     {
-        Ok(PathBuf::from("libonnxruntime.dylib"))
+        resolve_ort_lib_with_search(override_path, model_dir, ld_env.as_deref(), &[], true)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(PathBuf::from("libonnxruntime.so"))
+        let sys: Vec<&Path> = LINUX_SYSTEM_LIB_DIRS.iter().map(Path::new).collect();
+        resolve_ort_lib_with_search(override_path, model_dir, ld_env.as_deref(), &sys, false)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_v115_fix5b_resolve_linux_versioned_ort_in_ld_and_system_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sense_ort_search_{nanos}"));
+        let model_dir = root.join("empty_model");
+        let ld_dir = root.join("ld_custom");
+        let sys_dir = root.join("usr_lib_fake");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&ld_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let v_old = ld_dir.join("libonnxruntime.so.1.18.0");
+        let v_new = ld_dir.join("libonnxruntime.so.1.32.0");
+        fs::write(&v_old, b"fake").unwrap();
+        fs::write(&v_new, b"fake").unwrap();
+
+        // 1. Discovers versioned libonnxruntime.so.1.32.0 in LD_LIBRARY_PATH
+        let found_ld = resolve_ort_lib_with_search(
+            None,
+            &model_dir,
+            Some(&ld_dir.to_string_lossy()),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(found_ld, v_new);
+
+        // 2. Discovers versioned libonnxruntime.so.1.32.0 in Linux system library directory
+        let sys_so = sys_dir.join("libonnxruntime.so.1.32.0");
+        fs::write(&sys_so, b"fake").unwrap();
+        let found_sys = resolve_ort_lib_with_search(
+            None,
+            &model_dir,
+            None,
+            &[sys_dir.as_path()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(found_sys, sys_so);
+
+        // 3. Falls back cleanly to "libonnxruntime.so" for dynamic linker when absent on disk
+        let fallback = resolve_ort_lib_with_search(None, &model_dir, None, &[], false).unwrap();
+        assert_eq!(fallback, PathBuf::from("libonnxruntime.so"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

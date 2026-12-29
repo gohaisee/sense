@@ -411,7 +411,14 @@ impl OrtSessionWrapper {
             .map_err(|_| "invalid NUL byte in model_path")?;
 
         // SAFETY: `lib_c` is a valid NUL-terminated path string.
-        let dl_handle = unsafe { dlopen(lib_c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        let mut dl_handle = unsafe { dlopen(lib_c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if dl_handle.is_null() && ort_lib_path == Path::new("libonnxruntime.so") {
+            // Linux distros often install only the SONAME `libonnxruntime.so.1` without an unversioned dev symlink.
+            if let Ok(alt_c) = CString::new("libonnxruntime.so.1") {
+                // SAFETY: `alt_c` is a valid NUL-terminated static library name.
+                dl_handle = unsafe { dlopen(alt_c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            }
+        }
         if dl_handle.is_null() {
             // SAFETY: `dlerror()` returns a valid static C string or null after a failed `dlopen`.
             let err_str = unsafe {

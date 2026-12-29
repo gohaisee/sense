@@ -142,6 +142,7 @@ export interface CompactedTurn {
   out_tokens: number;
   source_ref: string;
   superseded_by: string | null;
+  truncated?: boolean;
 }
 
 export interface CompactResponse {
