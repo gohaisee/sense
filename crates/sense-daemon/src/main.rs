@@ -1,4 +1,4 @@
-//! `sense` (v1.1.1) - Unified Pure-Rust AI agent memory binary.
+//! `sense` (v1.1.2) - Unified Pure-Rust AI agent memory binary.
 //!
 //! Strictly `#![deny(unsafe_code)]` everywhere except isolated `ort_ffi.rs`, zero external Cargo deps,
 //! zero `.unwrap()`/`.expect()`/`panic!()`, and zero Python in the runtime.
@@ -27,7 +27,7 @@ mod tokenizer;
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -341,6 +341,31 @@ struct PureRustDaemonClient {
     stream: Option<BufReader<UnixStream>>,
 }
 
+fn read_last_nonempty_line_from(path: &Path, start_offset: u64) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if start_offset > 0 && start_offset < len {
+        let _ = f.seek(SeekFrom::Start(start_offset));
+    }
+    let mut buf = String::new();
+    let _ = f.take(16 * 1024).read_to_string(&mut buf);
+    let last_tail = buf
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(String::from);
+    if last_tail.is_some() || start_offset == 0 {
+        return last_tail;
+    }
+    let full = fs::read_to_string(path).ok()?;
+    full.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(String::from)
+}
+
 impl PureRustDaemonClient {
     fn connect(&mut self) -> bool {
         self.stream = None;
@@ -380,6 +405,7 @@ impl PureRustDaemonClient {
         }
 
         let log_path = self.state_dir.join("daemon.log");
+        let log_start_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let log_out = OpenOptions::new()
             .create(true)
             .append(true)
@@ -421,7 +447,8 @@ impl PureRustDaemonClient {
             cmd.arg("--ort-lib").arg(ol);
         }
 
-        cmd.spawn()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("failed to spawn pure-rust sense daemon: {e}"))?;
 
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -429,7 +456,23 @@ impl PureRustDaemonClient {
             if self.connect() {
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(25));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Wait a tiny moment for stderr flush to land in daemon.log if empty.
+                    let detail = read_last_nonempty_line_from(&log_path, log_start_len)
+                        .map(|l| format!(": {l}"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "sense daemon exited immediately ({status}){detail} (see {})",
+                        log_path.display()
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!("failed to poll sense daemon child: {e}"));
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
         }
         Err(format!(
             "sense daemon failed to start within 12s (see {})",
@@ -451,6 +494,9 @@ impl PureRustDaemonClient {
             if self.stream.is_none()
                 && let Err(e) = self.ensure_daemon_running()
             {
+                if e.contains("exited immediately") {
+                    return Err(e);
+                }
                 last_err = e;
                 thread::sleep(Duration::from_millis(40 * (attempt + 1)));
                 continue;
@@ -483,7 +529,7 @@ impl PureRustDaemonClient {
     }
 }
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"sense_write","description":"Write a fact or invariant into SENSE v1.1.1 Pure-Rust 3-mode bi-temporal memory (LOCK / BitPointer / EVICT) under strict per-namespace byte budget.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"fact_id":{"type":"string"},"namespace":{"type":"string"},"recoverability":{"type":"string","enum":["irreversible","cheap","tool"],"default":"irreversible"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"source_ref":{"type":"string","default":""},"auto_supersede":{"type":"boolean","default":false},"supersedes_fact_id":{"type":"string"}},"required":["text"]}},{"name":"sense_delete","description":"Delete a fact by fact_id from namespace memory (L1/L2, BM25, MicroGraph, tags) and append a WAL tombstone.","inputSchema":{"type":"object","properties":{"fact_id":{"type":"string"},"namespace":{"type":"string"}},"required":["fact_id"]}},{"name":"sense_query","description":"Query SENSE v1.1.1 memory via Pure-Rust Hybrid BM25+RRF + 2-Hop CSR Micro-Graph + Two-Tier L1/L2 SIMD, with optional bi-temporal as_of/include_history and min_score ABSTAIN threshold.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"include_global":{"type":"boolean","default":true},"hybrid":{"type":"boolean","default":true},"enable_graph_hop":{"type":"boolean","default":true},"as_of":{"type":"integer"},"include_history":{"type":"boolean","default":false},"top_k":{"type":"integer","default":5,"minimum":1,"maximum":20},"min_score":{"type":"number"}},"required":["query"]}},{"name":"sense_stats","description":"Report byte usage, LOCK/PTR counts, Hot/Cold LRU stats, WAL stats, SIMD backend, and daemon RSS.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"}}}},{"name":"sense_snapshot","description":"Atomically flush SSNP v3 bi-temporal snapshot(s) + SWAL v1 to disk.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"compact_wal":{"type":"boolean","default":false}}}},{"name":"sense_namespaces","description":"List all known memory namespaces (hot & cold) with LOCK/PTR counts and byte utilization.","inputSchema":{"type":"object","properties":{}}},{"name":"sense_compact","description":"1ms Zero-LLM turn-level context compactor (KEEP_VERBATIM / POINTERIZE / DROP + ChangeGuard) guaranteeing out_tokens <= target_token_budget.","inputSchema":{"type":"object","properties":{"turns":{"type":"array","items":{"type":"object"}},"target_token_budget":{"type":"integer","default":4000,"minimum":64},"keep_recent_turns":{"type":"integer","default":6,"minimum":0},"enable_change_guard":{"type":"boolean","default":true},"enable_pointerize":{"type":"boolean","default":true}},"required":["turns"]}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"sense_write","description":"Write a fact or invariant into SENSE v1.1.2 Pure-Rust 3-mode bi-temporal memory (LOCK / BitPointer / EVICT) under strict per-namespace byte budget.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"fact_id":{"type":"string"},"namespace":{"type":"string"},"recoverability":{"type":"string","enum":["irreversible","cheap","tool"],"default":"irreversible"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"source_ref":{"type":"string","default":""},"auto_supersede":{"type":"boolean","default":false},"supersedes_fact_id":{"type":"string"}},"required":["text"]}},{"name":"sense_delete","description":"Delete a fact by fact_id from namespace memory (L1/L2, BM25, MicroGraph, tags) and append a WAL tombstone.","inputSchema":{"type":"object","properties":{"fact_id":{"type":"string"},"namespace":{"type":"string"}},"required":["fact_id"]}},{"name":"sense_query","description":"Query SENSE v1.1.2 memory via Pure-Rust Hybrid BM25+RRF + 2-Hop CSR Micro-Graph + Two-Tier L1/L2 SIMD, with optional bi-temporal as_of/include_history and min_score ABSTAIN threshold.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"include_global":{"type":"boolean","default":true},"hybrid":{"type":"boolean","default":true},"enable_graph_hop":{"type":"boolean","default":true},"as_of":{"type":"integer"},"include_history":{"type":"boolean","default":false},"top_k":{"type":"integer","default":5,"minimum":1,"maximum":20},"min_score":{"type":"number"}},"required":["query"]}},{"name":"sense_stats","description":"Report byte usage, LOCK/PTR counts, Hot/Cold LRU stats, WAL stats, SIMD backend, and daemon RSS.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"}}}},{"name":"sense_snapshot","description":"Atomically flush SSNP v3 bi-temporal snapshot(s) + SWAL v1 to disk.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"compact_wal":{"type":"boolean","default":false}}}},{"name":"sense_namespaces","description":"List all known memory namespaces (hot & cold) with LOCK/PTR counts and byte utilization.","inputSchema":{"type":"object","properties":{}}},{"name":"sense_compact","description":"1ms Zero-LLM turn-level context compactor (KEEP_VERBATIM / POINTERIZE / DROP + ChangeGuard) guaranteeing out_tokens <= target_token_budget.","inputSchema":{"type":"object","properties":{"turns":{"type":"array","items":{"type":"object"}},"target_token_budget":{"type":"integer","default":4000,"minimum":64},"keep_recent_turns":{"type":"integer","default":6,"minimum":0},"enable_change_guard":{"type":"boolean","default":true},"enable_pointerize":{"type":"boolean","default":true}},"required":["turns"]}}]}"#;
 
 fn rpc_error(id: JsonVal, code: i64, msg: &str) -> JsonVal {
     JsonVal::Obj(vec![
@@ -1082,6 +1128,6 @@ mod tests {
         let parsed = parse_json(TOOLS_LIST_JSON).unwrap();
         let tools = parsed.obj_get("tools").and_then(JsonVal::as_arr).unwrap();
         assert_eq!(tools.len(), 7);
-        assert_eq!(VERSION, "1.1.1");
+        assert_eq!(VERSION, "1.1.2");
     }
 }

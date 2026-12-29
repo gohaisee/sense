@@ -2,7 +2,7 @@
 //!
 //! Strictly `#![deny(unsafe_code)]`, zero external dependencies, zero `.unwrap()`/`.expect()`/`panic!()`.
 //!
-//! Hardened v1.1.1 architecture:
+//! Hardened v1.1.2 architecture:
 //! - Zero-busy-wait POSIX `poll()` multiplexing on Unix listener, TCP listener, and parked idle
 //!   HTTP Keep-Alive sockets (<= 0.1% idle CPU).
 //! - Isolated Unix worker pool + HTTP worker pool so HTTP load can never starve local `mcp`/`hook`.
@@ -43,7 +43,7 @@ use crate::ort_ffi::{
     poll_fds, shutdown_requested,
 };
 
-pub const VERSION: &str = "1.1.1";
+pub const VERSION: &str = "1.1.2";
 
 const MAX_UNIX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_REQ_LINE_BYTES: usize = 8 * 1024;

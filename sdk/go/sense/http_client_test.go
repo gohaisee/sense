@@ -68,7 +68,7 @@ func TestHTTPClientFullLifecycleAuthAndConcurrency(t *testing.T) {
 	if err != nil || health == nil || !health.OK {
 		t.Fatalf("daemon health failed: %v", err)
 	}
-	if health.Version != "1.1.1" || health.Runtime != "pure_rust" || health.TorchLoaded {
+	if health.Version != "1.1.2" || health.Runtime != "pure_rust" || health.TorchLoaded {
 		t.Fatalf("unexpected health payload: %+v", health)
 	}
 

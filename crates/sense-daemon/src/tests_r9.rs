@@ -274,7 +274,7 @@ fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
 
     let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
     assert_eq!(c_valid, 200);
-    assert!(body.contains("\"version\":\"1.1.1\""));
+    assert!(body.contains("\"version\":\"1.1.2\""));
 }
 
 #[test]
@@ -654,4 +654,151 @@ fn test_12_byo_dim_mismatch_error_and_min_score_abstain_and_evicted_ids() {
     assert_eq!(r2.obj_get("status").and_then(JsonVal::as_str), Some("ABSTAIN"));
     assert!(matches!(r2.obj_get("best_hit"), Some(JsonVal::Null)));
     assert_eq!(r2.obj_get("hits").and_then(JsonVal::as_arr).map(<[_]>::len), Some(0));
+}
+
+#[test]
+fn test_13_mcp_fast_fail_under_1s_when_daemon_crashes_immediately() {
+    let bin = find_sense_binary();
+    assert!(bin.exists(), "sense release binary not built at {}", bin.display());
+
+    let state_dir = tmp_dir("mcp_fast_fail");
+    // Socket path > 120 bytes exceeds Unix SUN_LEN (104 on macOS, 108 on Linux), causing immediate daemon exit.
+    let long_sock = state_dir.join(format!("{}.sock", "s".repeat(130)));
+
+    let t0 = Instant::now();
+    let mut child = Command::new(&bin)
+        .args([
+            "mcp",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--socket-path",
+            &long_sock.to_string_lossy(),
+            "--encoder-mode",
+            "byo",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"sense_stats\",\"arguments\":{}}}\n";
+        stdin.write_all(req.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let elapsed = t0.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let _ = fs::remove_dir_all(&state_dir);
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "sense mcp must fail fast (< 1s) on immediate daemon exit, took {:?}",
+        elapsed
+    );
+    assert!(
+        stdout.contains("exited immediately") && stdout.contains("sense daemon error:"),
+        "expected exit status + daemon.log reason in MCP error response, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_14_real_sbit_irreversible_8_of_8_locked_with_20_cheap_noise() {
+    let sbit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python/sense_mcp/assets/multilingual_controller.sbit");
+    let sbit_bytes = fs::read(&sbit_path).unwrap();
+    let ctrl = sense_core::controller::TernaryController::from_sbit_bytes(&sbit_bytes).unwrap();
+
+    let state_dir = tmp_dir("real_sbit_irrev");
+    let cfg = DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("s.sock"),
+        http_addr: None,
+        api_key: None,
+        budget_bytes: 8192,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        flush_interval_ms: 500,
+        workers: 2,
+        sync_wal_on_write: false,
+        online_adapt: false,
+        min_score: None,
+    };
+    let svc = SenseService::new(&cfg, Some(ctrl), NativeEncoder::byo(128)).unwrap();
+
+    let irrev_rules = [
+        ("r1", "Счет закрывается только после сверки баланса."),
+        ("r2", "Лимит возврата без менеджера 100 долларов."),
+        ("r3", "Never drop production tables without an archive snapshot."),
+        ("r4", "Политика ретраев: максимум 3 попытки с джиттером."),
+        ("r5", "Require Idempotency-Key header on POST /v1/pay."),
+        ("r6", "Кворум голосования в кластере минимум два узла."),
+        ("r7", "Always redact bearer tokens before writing structured logs."),
+        ("r8", "Бюджет памяти на неймспейс ограничен 8 KB."),
+    ];
+
+    for (fid, txt) in &irrev_rules {
+        // Supply extreme negative ctrl_features so the real 559B .sbit controller outputs low p_reuse (< 0.20)
+        let low_ctrl_feat = vec![-2.0f64; 76];
+        let params = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("sbit_ns".into())),
+            ("fact_id".into(), JsonVal::Str((*fid).to_string())),
+            ("text".into(), JsonVal::Str((*txt).to_string())),
+            ("recoverability".into(), JsonVal::Str("irreversible".into())),
+            (
+                "ctrl_features".into(),
+                JsonVal::Arr(low_ctrl_feat.into_iter().map(JsonVal::Num).collect()),
+            ),
+        ]);
+        let res = svc.op_write(&params).unwrap();
+        assert_eq!(
+            res.obj_get("decision").and_then(JsonVal::as_str),
+            Some("LOCK"),
+            "explicit Irreversible rule {fid} with real .sbit must LOCK on free budget, got {}",
+            res.to_json_string()
+        );
+    }
+
+    // 20 noisy Cheap logs with same low-score features must still be filtered/evicted.
+    let mut noise_evicted = 0usize;
+    for i in 0..20usize {
+        let low_ctrl_feat = vec![-2.0f64; 76];
+        let params = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("sbit_ns".into())),
+            ("fact_id".into(), JsonVal::Str(format!("cheap_log_{i:02}"))),
+            ("text".into(), JsonVal::Str(format!("INFO ping healthcheck ok seq={i}"))),
+            ("recoverability".into(), JsonVal::Str("cheap".into())),
+            (
+                "ctrl_features".into(),
+                JsonVal::Arr(low_ctrl_feat.into_iter().map(JsonVal::Num).collect()),
+            ),
+        ]);
+        let res = svc.op_write(&params).unwrap();
+        if res.obj_get("decision").and_then(JsonVal::as_str) == Some("EVICT") {
+            noise_evicted += 1;
+        }
+    }
+    assert!(
+        noise_evicted > 0,
+        "expected Cheap noisy logs with real .sbit to be evicted, got 0/20"
+    );
+
+    // All 8/8 Irreversible rules must be found on query!
+    for (fid, txt) in &irrev_rules {
+        let q = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("sbit_ns".into())),
+            ("query".into(), JsonVal::Str((*txt).to_string())),
+            ("include_global".into(), JsonVal::Bool(false)),
+            ("top_k".into(), JsonVal::Int(5)),
+        ]);
+        let r = svc.op_query(&q).unwrap();
+        let body = r.to_json_string();
+        assert!(
+            body.contains(&format!("\"fact_id\":\"{fid}\"")),
+            "Irreversible rule {fid} not found in query response: {body}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&state_dir);
 }
