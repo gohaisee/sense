@@ -70,7 +70,7 @@ describe("SENSE v1.0.0 TypeScript SDK against live Pure-Rust daemon", () => {
   test("health & Bearer auth enforcement (401)", async () => {
     const h = await client.health();
     expect(h.ok).toBe(true);
-    expect(h.version).toBe("1.1.2");
+    expect(h.version).toBe("1.1.3");
     expect(h.runtime).toBe("pure_rust");
     expect(h.torch_loaded).toBe(false);
 

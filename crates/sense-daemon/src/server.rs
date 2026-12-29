@@ -2,7 +2,7 @@
 //!
 //! Strictly `#![deny(unsafe_code)]`, zero external dependencies, zero `.unwrap()`/`.expect()`/`panic!()`.
 //!
-//! Hardened v1.1.2 architecture:
+//! Hardened v1.1.3 architecture:
 //! - Zero-busy-wait POSIX `poll()` multiplexing on Unix listener, TCP listener, and parked idle
 //!   HTTP Keep-Alive sockets (<= 0.1% idle CPU).
 //! - Isolated Unix worker pool + HTTP worker pool so HTTP load can never starve local `mcp`/`hook`.
@@ -43,7 +43,7 @@ use crate::ort_ffi::{
     poll_fds, shutdown_requested,
 };
 
-pub const VERSION: &str = "1.1.2";
+pub const VERSION: &str = "1.1.3";
 
 const MAX_UNIX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_REQ_LINE_BYTES: usize = 8 * 1024;
@@ -136,7 +136,8 @@ impl SenseService {
             .obj_get("text")
             .and_then(JsonVal::as_str)
             .ok_or_else(|| "sense_write requires string 'text'".to_string())?;
-        let ns = normalize_namespace(params.obj_get("namespace").and_then(JsonVal::as_str));
+        let ns = parse_validated_namespace(params.obj_get("namespace"))?
+            .unwrap_or_else(|| "default".to_string());
 
         let fact_id = match params.obj_get("fact_id").and_then(JsonVal::as_str) {
             Some(fid) if !fid.is_empty() => fid.chars().take(128).collect::<String>(),
@@ -236,8 +237,8 @@ impl SenseService {
             .and_then(JsonVal::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "sense_delete requires non-empty string 'fact_id'".to_string())?;
-        let raw_ns = params.obj_get("namespace").and_then(JsonVal::as_str);
-        let out = self.manager.delete(raw_ns, fact_id)?;
+        let ns_opt = parse_validated_namespace(params.obj_get("namespace"))?;
+        let out = self.manager.delete(ns_opt.as_deref(), fact_id)?;
         Ok(JsonVal::Obj(vec![
             ("namespace".into(), JsonVal::Str(out.namespace)),
             ("fact_id".into(), JsonVal::Str(out.fact_id)),
@@ -266,7 +267,8 @@ impl SenseService {
             .or_else(|| params.obj_get("question"))
             .and_then(JsonVal::as_str)
             .ok_or_else(|| "sense_query requires string 'query'".to_string())?;
-        let ns = normalize_namespace(params.obj_get("namespace").and_then(JsonVal::as_str));
+        let ns = parse_validated_namespace(params.obj_get("namespace"))?
+            .unwrap_or_else(|| "default".to_string());
         let include_global = params
             .obj_get("include_global")
             .and_then(JsonVal::as_bool)
@@ -369,7 +371,8 @@ impl SenseService {
     }
 
     pub fn op_top_locks(&self, params: &JsonVal) -> Result<JsonVal, String> {
-        let ns = normalize_namespace(params.obj_get("namespace").and_then(JsonVal::as_str));
+        let ns = parse_validated_namespace(params.obj_get("namespace"))?
+            .unwrap_or_else(|| "default".to_string());
         let include_global = params
             .obj_get("include_global")
             .and_then(JsonVal::as_bool)
@@ -444,10 +447,7 @@ impl SenseService {
     }
 
     pub fn op_stats(&self, params: &JsonVal) -> Result<JsonVal, String> {
-        if let Some(raw_ns) = params.obj_get("namespace").and_then(JsonVal::as_str)
-            && !raw_ns.is_empty()
-        {
-            let ns = normalize_namespace(Some(raw_ns));
+        if let Some(ns) = parse_validated_namespace(params.obj_get("namespace"))? {
             let (st, meta) = self.manager.namespace_stats(&ns)?;
             let raw_est = (st.total_writes as usize * (self.d_k + 64)).max(1);
             let saved = (1.0 - (st.used_bytes as f64 / raw_est as f64)).max(0.0);
@@ -524,11 +524,8 @@ impl SenseService {
     }
 
     pub fn op_snapshot(&self, params: &JsonVal) -> Result<JsonVal, String> {
-        let raw_ns = params
-            .obj_get("namespace")
-            .and_then(JsonVal::as_str)
-            .filter(|s| !s.is_empty());
-        let saved = self.manager.snapshot(raw_ns)?;
+        let ns_opt = parse_validated_namespace(params.obj_get("namespace"))?;
+        let saved = self.manager.snapshot(ns_opt.as_deref())?;
         let do_compact = params
             .obj_get("compact_wal")
             .and_then(JsonVal::as_bool)
@@ -536,7 +533,7 @@ impl SenseService {
         if do_compact {
             let _ = self.manager.compact_wal();
         }
-        if raw_ns.is_some()
+        if ns_opt.is_some()
             && let Some(first) = saved.first()
         {
             return Ok(JsonVal::Obj(vec![
@@ -1511,12 +1508,10 @@ fn route_http(
             let mut params = JsonVal::Obj(Vec::new());
             if let Some(qs) = query_str {
                 for pair in qs.split('&') {
-                    if let Some((k, v)) = pair.split_once('=')
-                        && !v.is_empty()
-                    {
+                    if let Some((k, v)) = pair.split_once('=') {
                         if k == "namespace" {
                             params.obj_set("namespace", JsonVal::Str(url_decode_lossy(v)));
-                        } else if k == "fact_id" {
+                        } else if k == "fact_id" && !v.is_empty() {
                             params.obj_set("fact_id", JsonVal::Str(url_decode_lossy(v)));
                         }
                     }
@@ -1545,7 +1540,6 @@ fn route_http(
                 for pair in qs.split('&') {
                     if let Some((k, v)) = pair.split_once('=')
                         && k == "namespace"
-                        && !v.is_empty()
                     {
                         params.obj_set("namespace", JsonVal::Str(url_decode_lossy(v)));
                     }
@@ -1553,6 +1547,7 @@ fn route_http(
             }
             match service.op_stats(&params) {
                 Ok(v) => (200, "OK", v),
+                Err(e) if e.starts_with("invalid namespace:") => (400, "Bad Request", err_json(&e)),
                 Err(e) => (500, "Internal Server Error", err_json(&e)),
             }
         }
@@ -1620,6 +1615,33 @@ fn url_decode_lossy(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_validated_namespace(v: Option<&JsonVal>) -> Result<Option<String>, String> {
+    match v {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Str(s)) => {
+            if s.as_bytes().contains(&0) {
+                return Err("invalid namespace: NUL byte is not allowed".to_string());
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("invalid namespace: must not be empty or whitespace".to_string());
+            }
+            if trimmed.len() > 128 {
+                return Err(format!(
+                    "invalid namespace: length {} exceeds 128 bytes",
+                    trimmed.len()
+                ));
+            }
+            let norm = normalize_namespace(Some(trimmed));
+            if norm.is_empty() {
+                return Err("invalid namespace: must not be empty".to_string());
+            }
+            Ok(Some(norm))
+        }
+        Some(_) => Err("invalid namespace: expected string".to_string()),
+    }
 }
 
 fn parse_tags(v: Option<&JsonVal>) -> Vec<String> {
@@ -1707,6 +1729,7 @@ fn hit_to_json(h: &ResolvedHit) -> JsonVal {
         ("score".into(), JsonVal::Num(round5(f64::from(h.score)))),
         ("dense_score".into(), JsonVal::Num(round5(f64::from(h.dense_score)))),
         ("lexical_score".into(), JsonVal::Num(round5(f64::from(h.lexical_score)))),
+        ("via_2hop".into(), JsonVal::Bool(h.via_2hop)),
         ("refetched".into(), JsonVal::Bool(h.refetched)),
         ("refetch_cost".into(), JsonVal::Num(round4(f64::from(h.refetch_cost)))),
         ("source_ref".into(), JsonVal::Str(h.source_ref.clone())),

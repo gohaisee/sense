@@ -274,7 +274,7 @@ fn test_04_bearer_auth_401_missing_wrong_200_valid_health_open() {
 
     let (c_valid, body) = http_req(srv.port, "GET", "/v1/stats", None, Some("super_secret_key_101"));
     assert_eq!(c_valid, 200);
-    assert!(body.contains("\"version\":\"1.1.2\""));
+    assert!(body.contains("\"version\":\"1.1.3\""));
 }
 
 #[test]
@@ -801,4 +801,310 @@ fn test_14_real_sbit_irreversible_8_of_8_locked_with_20_cheap_noise() {
     }
 
     let _ = fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn test_15_v113_real_sbit_10_irreversible_survive_40_cheap_noise_in_8kb() {
+    let sbit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python/sense_mcp/assets/multilingual_controller.sbit");
+    let sbit_bytes = fs::read(&sbit_path).unwrap();
+    let ctrl = sense_core::controller::TernaryController::from_sbit_bytes(&sbit_bytes).unwrap();
+
+    let state_dir = tmp_dir("v113_sbit_flood");
+    let cfg = DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("s.sock"),
+        http_addr: None,
+        api_key: None,
+        budget_bytes: 8192,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        flush_interval_ms: 500,
+        workers: 2,
+        sync_wal_on_write: false,
+        online_adapt: false,
+        min_score: None,
+    };
+    let svc = SenseService::new(&cfg, Some(ctrl), NativeEncoder::byo(128)).unwrap();
+
+    for i in 0..10usize {
+        let mut e = vec![0.0f64; 128];
+        e[i] = 1.0;
+        let params = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("flood_ns".into())),
+            ("fact_id".into(), JsonVal::Str(format!("ir_{i:02}"))),
+            (
+                "text".into(),
+                JsonVal::Str(format!("Mandatory invariant INV_KEY_{i:02} must never be evicted.")),
+            ),
+            ("recoverability".into(), JsonVal::Str("irreversible".into())),
+            (
+                "key_vec".into(),
+                JsonVal::Arr(e.into_iter().map(JsonVal::Num).collect()),
+            ),
+        ]);
+        let res = svc.op_write(&params).unwrap();
+        assert_eq!(res.obj_get("decision").and_then(JsonVal::as_str), Some("LOCK"));
+    }
+
+    // Flood 40 Cheap logs with high ctrl_features (adversarial case where .sbit scores Cheap high).
+    for i in 0..40usize {
+        let mut e = vec![0.0f64; 128];
+        e[20 + (i % 80)] = 1.0;
+        let high_feat = vec![2.0f64; 76];
+        let params = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("flood_ns".into())),
+            ("fact_id".into(), JsonVal::Str(format!("noise_{i:02}"))),
+            (
+                "text".into(),
+                JsonVal::Str(format!("INFO debug log trace entry number {i} status 200 ok")),
+            ),
+            ("recoverability".into(), JsonVal::Str("cheap".into())),
+            (
+                "key_vec".into(),
+                JsonVal::Arr(e.into_iter().map(JsonVal::Num).collect()),
+            ),
+            (
+                "ctrl_features".into(),
+                JsonVal::Arr(high_feat.into_iter().map(JsonVal::Num).collect()),
+            ),
+        ]);
+        let _ = svc.op_write(&params).unwrap();
+    }
+
+    // All 10/10 Irreversible invariants MUST still be present in LOCK memory!
+    for i in 0..10usize {
+        let mut e = vec![0.0f64; 128];
+        e[i] = 1.0;
+        let q = JsonVal::Obj(vec![
+            ("namespace".into(), JsonVal::Str("flood_ns".into())),
+            ("query".into(), JsonVal::Str(format!("INV_KEY_{i:02}"))),
+            (
+                "query_vec".into(),
+                JsonVal::Arr(e.into_iter().map(JsonVal::Num).collect()),
+            ),
+            ("include_global".into(), JsonVal::Bool(false)),
+            ("top_k".into(), JsonVal::Int(5)),
+        ]);
+        let r = svc.op_query(&q).unwrap();
+        let body = r.to_json_string();
+        assert!(
+            body.contains(&format!("\"fact_id\":\"ir_{i:02}\"")),
+            "Irreversible fact ir_{i:02} lost after 40 Cheap flood: {body}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn test_16_v113_http_two_hop_via_2hop_flag_and_namespace_validation() {
+    let srv = TestServer::start("v113_http_ns", None, 16);
+
+    // 1. Namespace validation: empty, whitespace, NUL, >128B rejected with HTTP 400!
+    let bad_ns_cases = [
+        r#"{"namespace":"","text":"bad empty"}"#,
+        r#"{"namespace":"   ","text":"bad ws"}"#,
+        r#"{"namespace":"bad\u0000ns","text":"bad nul"}"#,
+    ];
+    for body in &bad_ns_cases {
+        let (code, resp) = http_req(srv.port, "POST", "/v1/write", Some(body), None);
+        assert_eq!(code, 400, "expected 400 for body={body}, got {code}: {resp}");
+        assert!(resp.contains("invalid namespace"));
+    }
+    let long_ns = "n".repeat(129);
+    let long_body = format!(r#"{{"namespace":"{long_ns}","text":"too long"}}"#);
+    let (c_long, b_long) = http_req(srv.port, "POST", "/v1/write", Some(&long_body), None);
+    assert_eq!(c_long, 400, "expected 400 for 129B namespace, got {c_long}: {b_long}");
+
+    let (c_q_bad, _) = http_req(srv.port, "POST", "/v1/query", Some(r#"{"namespace":"","query":"hi"}"#), None);
+    assert_eq!(c_q_bad, 400);
+    let (c_d_bad, _) = http_req(srv.port, "POST", "/v1/delete", Some(r#"{"namespace":"   ","fact_id":"x"}"#), None);
+    assert_eq!(c_d_bad, 400);
+    let (c_s_bad, _) = http_req(srv.port, "GET", "/v1/stats?namespace=", None, None);
+    assert_eq!(c_s_bad, 400);
+    let (c_snap_bad, _) = http_req(srv.port, "POST", "/v1/snapshot", Some(r#"{"namespace":""}"#), None);
+    assert_eq!(c_snap_bad, 400);
+
+    // Omitted namespace still works (defaults to "default" / global stats)
+    let (c_ok_w, b_ok_w) = http_req(srv.port, "POST", "/v1/write", Some(r#"{"text":"default ns ok"}"#), None);
+    assert_eq!(c_ok_w, 200, "omitted namespace write failed: {b_ok_w}");
+    assert!(b_ok_w.contains("\"namespace\":\"default\""));
+    let (c_ok_s, _) = http_req(srv.port, "GET", "/v1/stats", None, None);
+    assert_eq!(c_ok_s, 200);
+
+    // 2. HTTP /v1/query with min_score=0.25 preserves 2-hop hit and sets via_2hop=true!
+    let mut e0 = vec![0.0f64; 128];
+    e0[0] = 1.0;
+    let mut e1 = vec![0.0f64; 128];
+    e1[1] = 1.0;
+    let mut e9 = vec![0.0f64; 128];
+    e9[9] = 1.0;
+
+    let w1 = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop_http".into())),
+        ("fact_id".into(), JsonVal::Str("h1".into())),
+        ("text".into(), JsonVal::Str("Service svc-orders writes to queue rmq_settle_v4.".into())),
+        ("key_vec".into(), JsonVal::Arr(e0.iter().map(|&x| JsonVal::Num(x)).collect())),
+    ]);
+    let w2 = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop_http".into())),
+        ("fact_id".into(), JsonVal::Str("h2".into())),
+        ("text".into(), JsonVal::Str("Queue rmq_settle_v4 retries SQLSTATE 40001.".into())),
+        ("key_vec".into(), JsonVal::Arr(e1.iter().map(|&x| JsonVal::Num(x)).collect())),
+    ]);
+    assert_eq!(http_req(srv.port, "POST", "/v1/write", Some(&w1.to_json_string()), None).0, 200);
+    assert_eq!(http_req(srv.port, "POST", "/v1/write", Some(&w2.to_json_string()), None).0, 200);
+
+    let q_hop = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop_http".into())),
+        ("query".into(), JsonVal::Str("What retry policy applies to svc-orders?".into())),
+        ("query_vec".into(), JsonVal::Arr(e0.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+        ("min_score".into(), JsonVal::Num(0.25)),
+        ("top_k".into(), JsonVal::Int(5)),
+    ]);
+    let (qc, qb) = http_req(srv.port, "POST", "/v1/query", Some(&q_hop.to_json_string()), None);
+    assert_eq!(qc, 200);
+    let qj = parse_json(&qb).unwrap();
+    let hits = qj.obj_get("hits").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        hits.iter().any(|h| h.obj_get("fact_id").and_then(JsonVal::as_str) == Some("h1")
+            && h.obj_get("via_2hop").and_then(JsonVal::as_bool) == Some(false)),
+        "expected h1 with via_2hop=false in {qb}"
+    );
+    assert!(
+        hits.iter().any(|h| h.obj_get("fact_id").and_then(JsonVal::as_str) == Some("h2")
+            && h.obj_get("via_2hop").and_then(JsonVal::as_bool) == Some(true)),
+        "expected h2 with via_2hop=true in {qb}"
+    );
+
+    let q_abs = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hop_http".into())),
+        ("query".into(), JsonVal::Str("Как приготовить борщ?".into())),
+        ("query_vec".into(), JsonVal::Arr(e9.iter().map(|&x| JsonVal::Num(x)).collect())),
+        ("include_global".into(), JsonVal::Bool(false)),
+        ("min_score".into(), JsonVal::Num(0.25)),
+    ]);
+    let (ac, ab) = http_req(srv.port, "POST", "/v1/query", Some(&q_abs.to_json_string()), None);
+    assert_eq!(ac, 200);
+    assert!(ab.contains("\"status\":\"ABSTAIN\""), "expected ABSTAIN, got {ab}");
+}
+
+#[test]
+fn test_17_v113_cli_help_unknown_flags_and_hook_state_dir() {
+    let bin = find_sense_binary();
+    assert!(bin.exists(), "sense binary not built at {}", bin.display());
+
+    // 1. `--help` and `-h` exit 0 with usage on stdout
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["daemon", "--help"],
+        vec!["mcp", "--help"],
+        vec!["hook", "--help"],
+        vec!["hook", "session-start", "--help"],
+        vec!["status", "--help"],
+        vec!["compact", "--help"],
+    ] {
+        let out = Command::new(&bin).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected exit 0 for {:?}, got {:?} stderr={}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "missing Usage in stdout for {:?}: {stdout}", args);
+    }
+
+    // 2. Unknown subcommand / unknown flag exits 2 with non-empty stderr
+    for args in [
+        vec!["bogus-cmd"],
+        vec!["hook", "bogus"],
+        vec!["status", "--bogus-flag"],
+        vec!["hook", "session-start", "--bogus-flag"],
+        vec!["daemon", "--unknown-flag"],
+        vec!["mcp", "--state-dir"],
+    ] {
+        let out = Command::new(&bin).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {:?}, got {:?}",
+            args,
+            out.status.code()
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "expected error message on stderr for {:?}",
+            args
+        );
+    }
+
+    // 3. `sense hook session-start --state-dir <dir>` connects to daemon on custom state dir!
+    let srv = TestServer::start("v113_hook_sd", None, 16);
+    let w = JsonVal::Obj(vec![
+        ("namespace".into(), JsonVal::Str("hook_ns".into())),
+        ("fact_id".into(), JsonVal::Str("inv_hook_1".into())),
+        (
+            "text".into(),
+            JsonVal::Str("INVARIANT_HOOK_99: always flush WAL before snapshot.".into()),
+        ),
+        ("recoverability".into(), JsonVal::Str("irreversible".into())),
+    ]);
+    srv.service.op_write(&w).unwrap();
+
+    // Test via `--socket-path`
+    let mut child = Command::new(&bin)
+        .args([
+            "hook",
+            "session-start",
+            "--socket-path",
+            &srv.sock_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(b"{\"namespace\":\"hook_ns\"}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("INVARIANT_HOOK_99"),
+        "hook session-start --socket-path missed invariant: {stdout}"
+    );
+
+    // Test via `--state-dir` (uses default_socket_path(state_dir) = state_dir/sense.sock)
+    let default_sock = crate::default_socket_path(&srv.state_dir);
+    std::os::unix::fs::symlink(&srv.sock_path, &default_sock).unwrap();
+    let mut child2 = Command::new(&bin)
+        .args([
+            "hook",
+            "session-start",
+            "--state-dir",
+            &srv.state_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child2.stdin.take() {
+        stdin.write_all(b"{\"namespace\":\"hook_ns\"}").unwrap();
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    let _ = fs::remove_file(&default_sock);
+    assert_eq!(out2.status.code(), Some(0));
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("INVARIANT_HOOK_99"),
+        "hook session-start --state-dir missed invariant: {stdout2}"
+    );
 }

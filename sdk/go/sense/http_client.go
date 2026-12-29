@@ -122,6 +122,7 @@ type HTTPQueryHit struct {
 	Score        float64  `json:"score"`
 	DenseScore   float64  `json:"dense_score"`
 	LexicalScore float64  `json:"lexical_score"`
+	Via2Hop      bool     `json:"via_2hop,omitempty"`
 	Refetched    bool     `json:"refetched"`
 	RefetchCost  float64  `json:"refetch_cost"`
 	SourceRef    string   `json:"source_ref"`

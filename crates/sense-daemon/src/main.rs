@@ -1,4 +1,4 @@
-//! `sense` (v1.1.2) - Unified Pure-Rust AI agent memory binary.
+//! `sense` (v1.1.3) - Unified Pure-Rust AI agent memory binary.
 //!
 //! Strictly `#![deny(unsafe_code)]` everywhere except isolated `ort_ffi.rs`, zero external Cargo deps,
 //! zero `.unwrap()`/`.expect()`/`panic!()`, and zero Python in the runtime.
@@ -10,7 +10,7 @@
 //!   - `sense mcp [--state-dir DIR] [--socket-path SOCK] [--budget-bytes N] [--namespace NS]
 //!                [--encoder-mode onnx|byo] [--model-dir DIR] [--sbit FILE] [--sproj FILE]`
 //!     (Auto-starts `current_exe() daemon ...`, zero Python, zero `.venv`.)
-//!   - `sense hook session-start` (< 3 ms, strict fail-open `{}`)
+//!   - `sense hook session-start [--state-dir DIR] [--socket-path SOCK]` (< 3 ms, strict fail-open `{}`)
 //!   - `sense compact` (reads JSON from stdin, runs 1ms zero-LLM `sense_compact`, writes JSON to stdout)
 //!   - `sense status [--state-dir DIR] [--socket-path SOCK]`
 //!   - `sense encode-debug [--model-dir DIR] [--sproj FILE]` (for automated encoder parity verification)
@@ -179,77 +179,78 @@ fn cmd_daemon(args: &[String]) {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--state-dir" if i + 1 < args.len() => {
-                state_dir = expand_tilde(&args[i + 1]);
+            "--help" | "-h" => {
+                println!(
+                    "Usage: sense daemon [--state-dir DIR] [--socket-path SOCK] [--http-addr HOST:PORT] [--api-key KEY] [--budget-bytes N] [--d-k 128|384] [--max-hot-namespaces N] [--flush-interval-ms N] [--workers N] [--threads N] [--encoder-mode onnx|byo] [--model-dir DIR] [--sbit FILE] [--sproj FILE] [--ort-lib FILE] [--sync-wal] [--online-adapt] [--min-score F]"
+                );
+                return;
+            }
+            "--state-dir" => {
+                state_dir = expand_tilde(require_arg(args, i, "daemon"));
                 i += 2;
             }
-            "--socket-path" if i + 1 < args.len() => {
-                socket_path = Some(expand_tilde(&args[i + 1]));
+            "--socket-path" => {
+                socket_path = Some(expand_tilde(require_arg(args, i, "daemon")));
                 i += 2;
             }
-            "--http-addr" if i + 1 < args.len() => {
-                http_addr = Some(args[i + 1].clone());
+            "--http-addr" => {
+                http_addr = Some(require_arg(args, i, "daemon").to_string());
                 i += 2;
             }
-            "--api-key" if i + 1 < args.len() => {
-                api_key = Some(args[i + 1].clone());
+            "--api-key" => {
+                api_key = Some(require_arg(args, i, "daemon").to_string());
                 i += 2;
             }
-            "--budget-bytes" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    budget_bytes = v;
-                }
+            "--budget-bytes" => {
+                let raw = require_arg(args, i, "daemon");
+                budget_bytes = parse_flag_val(raw, "--budget-bytes", "daemon");
                 i += 2;
             }
-            "--d-k" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    d_k = v;
-                }
+            "--d-k" => {
+                let raw = require_arg(args, i, "daemon");
+                d_k = parse_flag_val(raw, "--d-k", "daemon");
                 i += 2;
             }
-            "--max-hot-namespaces" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    max_hot_namespaces = v;
-                }
+            "--max-hot-namespaces" => {
+                let raw = require_arg(args, i, "daemon");
+                max_hot_namespaces = parse_flag_val(raw, "--max-hot-namespaces", "daemon");
                 i += 2;
             }
-            "--flush-interval-ms" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<u64>() {
-                    flush_interval_ms = v;
-                }
+            "--flush-interval-ms" => {
+                let raw = require_arg(args, i, "daemon");
+                flush_interval_ms = parse_flag_val(raw, "--flush-interval-ms", "daemon");
                 i += 2;
             }
-            "--workers" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    workers = v;
-                }
+            "--workers" => {
+                let raw = require_arg(args, i, "daemon");
+                workers = parse_flag_val(raw, "--workers", "daemon");
                 i += 2;
             }
-            "--threads" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<i32>() {
-                    intra_threads = v.max(1);
-                }
+            "--threads" => {
+                let raw = require_arg(args, i, "daemon");
+                let v: i32 = parse_flag_val(raw, "--threads", "daemon");
+                intra_threads = v.max(1);
                 i += 2;
             }
-            "--encoder-mode" if i + 1 < args.len() => {
-                encoder_mode = args[i + 1].to_ascii_lowercase();
+            "--encoder-mode" => {
+                encoder_mode = require_arg(args, i, "daemon").to_ascii_lowercase();
                 i += 2;
             }
-            "--model-dir" if i + 1 < args.len() => {
-                model_dir = expand_tilde(&args[i + 1]);
+            "--model-dir" => {
+                model_dir = expand_tilde(require_arg(args, i, "daemon"));
                 i += 2;
             }
-            "--sbit" if i + 1 < args.len() => {
-                sbit_path = expand_tilde(&args[i + 1]);
+            "--sbit" => {
+                sbit_path = expand_tilde(require_arg(args, i, "daemon"));
                 sbit_explicit = true;
                 i += 2;
             }
-            "--sproj" if i + 1 < args.len() => {
-                sproj_path = expand_tilde(&args[i + 1]);
+            "--sproj" => {
+                sproj_path = expand_tilde(require_arg(args, i, "daemon"));
                 i += 2;
             }
-            "--ort-lib" if i + 1 < args.len() => {
-                ort_lib = Some(expand_tilde(&args[i + 1]));
+            "--ort-lib" => {
+                ort_lib = Some(expand_tilde(require_arg(args, i, "daemon")));
                 i += 2;
             }
             "--sync-wal" => {
@@ -260,15 +261,20 @@ fn cmd_daemon(args: &[String]) {
                 online_adapt = true;
                 i += 1;
             }
-            "--min-score" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<f32>()
-                    && v.is_finite()
-                {
-                    min_score = Some(v);
+            "--min-score" => {
+                let raw = require_arg(args, i, "daemon");
+                let v: f32 = parse_flag_val(raw, "--min-score", "daemon");
+                if !v.is_finite() {
+                    eprintln!("sense daemon: --min-score must be finite, got {raw}");
+                    std::process::exit(2);
                 }
+                min_score = Some(v);
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                eprintln!("sense daemon: unknown argument '{other}' (try `sense daemon --help`)");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -529,7 +535,7 @@ impl PureRustDaemonClient {
     }
 }
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"sense_write","description":"Write a fact or invariant into SENSE v1.1.2 Pure-Rust 3-mode bi-temporal memory (LOCK / BitPointer / EVICT) under strict per-namespace byte budget.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"fact_id":{"type":"string"},"namespace":{"type":"string"},"recoverability":{"type":"string","enum":["irreversible","cheap","tool"],"default":"irreversible"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"source_ref":{"type":"string","default":""},"auto_supersede":{"type":"boolean","default":false},"supersedes_fact_id":{"type":"string"}},"required":["text"]}},{"name":"sense_delete","description":"Delete a fact by fact_id from namespace memory (L1/L2, BM25, MicroGraph, tags) and append a WAL tombstone.","inputSchema":{"type":"object","properties":{"fact_id":{"type":"string"},"namespace":{"type":"string"}},"required":["fact_id"]}},{"name":"sense_query","description":"Query SENSE v1.1.2 memory via Pure-Rust Hybrid BM25+RRF + 2-Hop CSR Micro-Graph + Two-Tier L1/L2 SIMD, with optional bi-temporal as_of/include_history and min_score ABSTAIN threshold.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"include_global":{"type":"boolean","default":true},"hybrid":{"type":"boolean","default":true},"enable_graph_hop":{"type":"boolean","default":true},"as_of":{"type":"integer"},"include_history":{"type":"boolean","default":false},"top_k":{"type":"integer","default":5,"minimum":1,"maximum":20},"min_score":{"type":"number"}},"required":["query"]}},{"name":"sense_stats","description":"Report byte usage, LOCK/PTR counts, Hot/Cold LRU stats, WAL stats, SIMD backend, and daemon RSS.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"}}}},{"name":"sense_snapshot","description":"Atomically flush SSNP v3 bi-temporal snapshot(s) + SWAL v1 to disk.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"compact_wal":{"type":"boolean","default":false}}}},{"name":"sense_namespaces","description":"List all known memory namespaces (hot & cold) with LOCK/PTR counts and byte utilization.","inputSchema":{"type":"object","properties":{}}},{"name":"sense_compact","description":"1ms Zero-LLM turn-level context compactor (KEEP_VERBATIM / POINTERIZE / DROP + ChangeGuard) guaranteeing out_tokens <= target_token_budget.","inputSchema":{"type":"object","properties":{"turns":{"type":"array","items":{"type":"object"}},"target_token_budget":{"type":"integer","default":4000,"minimum":64},"keep_recent_turns":{"type":"integer","default":6,"minimum":0},"enable_change_guard":{"type":"boolean","default":true},"enable_pointerize":{"type":"boolean","default":true}},"required":["turns"]}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"sense_write","description":"Write a fact or invariant into SENSE v1.1.3 Pure-Rust 3-mode bi-temporal memory (LOCK / BitPointer / EVICT) under strict per-namespace byte budget.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"fact_id":{"type":"string"},"namespace":{"type":"string"},"recoverability":{"type":"string","enum":["irreversible","cheap","tool"],"default":"irreversible"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"source_ref":{"type":"string","default":""},"auto_supersede":{"type":"boolean","default":false},"supersedes_fact_id":{"type":"string"}},"required":["text"]}},{"name":"sense_delete","description":"Delete a fact by fact_id from namespace memory (L1/L2, BM25, MicroGraph, tags) and append a WAL tombstone.","inputSchema":{"type":"object","properties":{"fact_id":{"type":"string"},"namespace":{"type":"string"}},"required":["fact_id"]}},{"name":"sense_query","description":"Query SENSE v1.1.3 memory via Pure-Rust Hybrid BM25+RRF + 2-Hop CSR Micro-Graph + Two-Tier L1/L2 SIMD, with optional bi-temporal as_of/include_history and min_score ABSTAIN threshold.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"include_global":{"type":"boolean","default":true},"hybrid":{"type":"boolean","default":true},"enable_graph_hop":{"type":"boolean","default":true},"as_of":{"type":"integer"},"include_history":{"type":"boolean","default":false},"top_k":{"type":"integer","default":5,"minimum":1,"maximum":20},"min_score":{"type":"number"}},"required":["query"]}},{"name":"sense_stats","description":"Report byte usage, LOCK/PTR counts, Hot/Cold LRU stats, WAL stats, SIMD backend, and daemon RSS.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"}}}},{"name":"sense_snapshot","description":"Atomically flush SSNP v3 bi-temporal snapshot(s) + SWAL v1 to disk.","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"compact_wal":{"type":"boolean","default":false}}}},{"name":"sense_namespaces","description":"List all known memory namespaces (hot & cold) with LOCK/PTR counts and byte utilization.","inputSchema":{"type":"object","properties":{}}},{"name":"sense_compact","description":"1ms Zero-LLM turn-level context compactor (KEEP_VERBATIM / POINTERIZE / DROP + ChangeGuard) guaranteeing out_tokens <= target_token_budget.","inputSchema":{"type":"object","properties":{"turns":{"type":"array","items":{"type":"object"}},"target_token_budget":{"type":"integer","default":4000,"minimum":64},"keep_recent_turns":{"type":"integer","default":6,"minimum":0},"enable_change_guard":{"type":"boolean","default":true},"enable_pointerize":{"type":"boolean","default":true}},"required":["turns"]}}]}"#;
 
 fn rpc_error(id: JsonVal, code: i64, msg: &str) -> JsonVal {
     JsonVal::Obj(vec![
@@ -699,60 +705,69 @@ fn cmd_mcp(args: &[String]) {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--state-dir" if i + 1 < args.len() => {
-                state_dir = expand_tilde(&args[i + 1]);
+            "--help" | "-h" => {
+                println!(
+                    "Usage: sense mcp [--state-dir DIR] [--socket-path SOCK] [--budget-bytes N] [--d-k 128|384] [--min-score F] [--namespace NS] [--encoder-mode onnx|byo] [--model-dir DIR] [--sbit FILE] [--sproj FILE] [--ort-lib FILE]"
+                );
+                return;
+            }
+            "--state-dir" => {
+                state_dir = expand_tilde(require_arg(args, i, "mcp"));
                 i += 2;
             }
-            "--socket-path" if i + 1 < args.len() => {
-                socket_path = Some(expand_tilde(&args[i + 1]));
+            "--socket-path" => {
+                socket_path = Some(expand_tilde(require_arg(args, i, "mcp")));
                 i += 2;
             }
-            "--budget-bytes" if i + 1 < args.len() => {
-                if let Ok(b) = args[i + 1].parse::<usize>() {
-                    budget_bytes = b;
+            "--budget-bytes" => {
+                let raw = require_arg(args, i, "mcp");
+                budget_bytes = parse_flag_val(raw, "--budget-bytes", "mcp");
+                i += 2;
+            }
+            "--d-k" => {
+                let raw = require_arg(args, i, "mcp");
+                d_k = parse_flag_val(raw, "--d-k", "mcp");
+                i += 2;
+            }
+            "--min-score" => {
+                let raw = require_arg(args, i, "mcp");
+                let v: f32 = parse_flag_val(raw, "--min-score", "mcp");
+                if !v.is_finite() {
+                    eprintln!("sense mcp: --min-score must be finite, got {raw}");
+                    std::process::exit(2);
                 }
+                min_score = Some(v);
                 i += 2;
             }
-            "--d-k" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    d_k = v;
-                }
+            "--namespace" => {
+                ns_override = Some(normalize_namespace(Some(require_arg(args, i, "mcp"))));
                 i += 2;
             }
-            "--min-score" if i + 1 < args.len() => {
-                if let Ok(v) = args[i + 1].parse::<f32>()
-                    && v.is_finite()
-                {
-                    min_score = Some(v);
-                }
+            "--encoder-mode" => {
+                encoder_mode = require_arg(args, i, "mcp").to_ascii_lowercase();
                 i += 2;
             }
-            "--namespace" if i + 1 < args.len() => {
-                ns_override = Some(normalize_namespace(Some(&args[i + 1])));
+            "--model-dir" => {
+                model_dir = expand_tilde(require_arg(args, i, "mcp"));
                 i += 2;
             }
-            "--encoder-mode" if i + 1 < args.len() => {
-                encoder_mode = args[i + 1].to_ascii_lowercase();
-                i += 2;
-            }
-            "--model-dir" if i + 1 < args.len() => {
-                model_dir = expand_tilde(&args[i + 1]);
-                i += 2;
-            }
-            "--sbit" if i + 1 < args.len() => {
-                sbit_path = expand_tilde(&args[i + 1]);
+            "--sbit" => {
+                sbit_path = expand_tilde(require_arg(args, i, "mcp"));
                 _sbit_explicit = true;
                 i += 2;
             }
-            "--sproj" if i + 1 < args.len() => {
-                sproj_path = expand_tilde(&args[i + 1]);
+            "--sproj" => {
+                sproj_path = expand_tilde(require_arg(args, i, "mcp"));
                 i += 2;
             }
-            "--ort-lib" if i + 1 < args.len() => {
-                ort_lib = Some(expand_tilde(&args[i + 1]));
+            "--ort-lib" => {
+                ort_lib = Some(expand_tilde(require_arg(args, i, "mcp")));
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                eprintln!("sense mcp: unknown argument '{other}' (try `sense mcp --help`)");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -808,7 +823,33 @@ fn cmd_mcp(args: &[String]) {
 // Subcommand: `sense hook session-start` (< 3 ms, strict fail-open `{}`)
 // ---------------------------------------------------------------------------
 
-fn cmd_hook_session_start() {
+fn cmd_hook_session_start(args: &[String]) {
+    let mut state_dir_arg: Option<PathBuf> = None;
+    let mut socket_path_arg: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("Usage: sense hook session-start [--state-dir DIR] [--socket-path SOCK]");
+                return;
+            }
+            "--state-dir" => {
+                state_dir_arg = Some(expand_tilde(require_arg(args, i, "hook session-start")));
+                i += 2;
+            }
+            "--socket-path" => {
+                socket_path_arg = Some(expand_tilde(require_arg(args, i, "hook session-start")));
+                i += 2;
+            }
+            other => {
+                eprintln!(
+                    "sense hook session-start: unknown argument '{other}' (try `sense hook session-start --help`)"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
     let mut cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut ns_override = env::var("SENSE_NAMESPACE").ok().filter(|s| !s.trim().is_empty());
 
@@ -835,11 +876,17 @@ fn cmd_hook_session_start() {
     }
 
     let ns = ns_override.unwrap_or_else(|| detect_namespace_from_cwd(&cwd));
-    let sock_path = env::var("SENSE_SOCKET_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|| default_socket_path(&default_state_dir()));
+    let sock_path = if let Some(s) = socket_path_arg {
+        s
+    } else if let Some(sd) = state_dir_arg {
+        default_socket_path(&sd)
+    } else {
+        env::var("SENSE_SOCKET_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| default_socket_path(&default_state_dir()))
+    };
 
     if !sock_path.exists() {
         println!("{{}}");
@@ -942,11 +989,19 @@ fn cmd_compact(args: &[String]) {
     let (_, mut sbit_path, _) = default_model_assets();
     let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "--sbit" && i + 1 < args.len() {
-            sbit_path = expand_tilde(&args[i + 1]);
-            i += 2;
-        } else {
-            i += 1;
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("Usage: sense compact [--sbit FILE]");
+                return;
+            }
+            "--sbit" => {
+                sbit_path = expand_tilde(require_arg(args, i, "compact"));
+                i += 2;
+            }
+            other => {
+                eprintln!("sense compact: unknown argument '{other}' (try `sense compact --help`)");
+                std::process::exit(2);
+            }
         }
     }
     let controller = if sbit_path.exists() {
@@ -988,15 +1043,22 @@ fn cmd_status(args: &[String]) {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--state-dir" if i + 1 < args.len() => {
-                state_dir = expand_tilde(&args[i + 1]);
+            "--help" | "-h" => {
+                println!("Usage: sense status [--state-dir DIR] [--socket-path SOCK]");
+                return;
+            }
+            "--state-dir" => {
+                state_dir = expand_tilde(require_arg(args, i, "status"));
                 i += 2;
             }
-            "--socket-path" if i + 1 < args.len() => {
-                socket_path = Some(expand_tilde(&args[i + 1]));
+            "--socket-path" => {
+                socket_path = Some(expand_tilde(require_arg(args, i, "status")));
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                eprintln!("sense status: unknown argument '{other}' (try `sense status --help`)");
+                std::process::exit(2);
+            }
         }
     }
     let sock = socket_path.unwrap_or_else(|| default_socket_path(&state_dir));
@@ -1034,19 +1096,28 @@ fn cmd_encode_debug(args: &[String]) {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--model-dir" if i + 1 < args.len() => {
-                model_dir = expand_tilde(&args[i + 1]);
+            "--help" | "-h" => {
+                println!("Usage: sense encode-debug [--model-dir DIR] [--sproj FILE] [--ort-lib FILE]");
+                return;
+            }
+            "--model-dir" => {
+                model_dir = expand_tilde(require_arg(args, i, "encode-debug"));
                 i += 2;
             }
-            "--sproj" if i + 1 < args.len() => {
-                sproj_path = expand_tilde(&args[i + 1]);
+            "--sproj" => {
+                sproj_path = expand_tilde(require_arg(args, i, "encode-debug"));
                 i += 2;
             }
-            "--ort-lib" if i + 1 < args.len() => {
-                ort_lib = Some(expand_tilde(&args[i + 1]));
+            "--ort-lib" => {
+                ort_lib = Some(expand_tilde(require_arg(args, i, "encode-debug")));
                 i += 2;
             }
-            _ => i += 1,
+            other => {
+                eprintln!(
+                    "sense encode-debug: unknown argument '{other}' (try `sense encode-debug --help`)"
+                );
+                std::process::exit(2);
+            }
         }
     }
     let enc = match NativeEncoder::load_onnx(&model_dir, Some(&sproj_path), ort_lib.as_deref(), 128, 1) {
@@ -1097,22 +1168,62 @@ fn cmd_encode_debug(args: &[String]) {
     }
 }
 
+fn require_arg<'a>(args: &'a [String], idx: usize, subcmd: &str) -> &'a str {
+    if let Some(val) = args.get(idx + 1) {
+        val.as_str()
+    } else {
+        let flag = args.get(idx).map(String::as_str).unwrap_or("");
+        eprintln!("sense {subcmd}: flag '{flag}' requires a value");
+        std::process::exit(2);
+    }
+}
+
+fn parse_flag_val<T: std::str::FromStr>(raw: &str, flag: &str, subcmd: &str) -> T {
+    match raw.parse::<T>() {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("sense {subcmd}: invalid value '{raw}' for {flag}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn usage_text() -> String {
+    format!(
+        "SENSE {VERSION} - Pure-Rust AI Agent Memory Engine\nUsage:\n  sense daemon [--state-dir DIR] [--socket-path SOCK] [--http-addr HOST:PORT] [--api-key KEY] [--d-k 128|384] [--min-score F] [--encoder-mode onnx|byo] [--online-adapt]\n  sense mcp [--state-dir DIR] [--socket-path SOCK] [--namespace NS] [--d-k 128|384] [--min-score F] [--encoder-mode onnx|byo]\n  sense hook session-start [--state-dir DIR] [--socket-path SOCK]\n  sense compact [--sbit FILE]\n  sense status [--state-dir DIR] [--socket-path SOCK]\n  sense --help | -h\n  sense --version | -V"
+    )
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("daemon") => cmd_daemon(&args[2..]),
         Some("mcp") => cmd_mcp(&args[2..]),
-        Some("hook") if args.get(2).map(String::as_str) == Some("session-start") => {
-            cmd_hook_session_start();
-        }
+        Some("hook") => match args.get(2).map(String::as_str) {
+            Some("session-start") => cmd_hook_session_start(&args[3..]),
+            Some("--help") | Some("-h") => {
+                println!("Usage: sense hook session-start [--state-dir DIR] [--socket-path SOCK]");
+            }
+            Some(other) => {
+                eprintln!("sense hook: unknown subcommand '{other}' (expected: session-start)");
+                std::process::exit(2);
+            }
+            None => {
+                eprintln!("sense hook: missing subcommand (expected: session-start)");
+                std::process::exit(2);
+            }
+        },
         Some("compact") => cmd_compact(&args[2..]),
         Some("status") => cmd_status(&args[2..]),
         Some("encode-debug") => cmd_encode_debug(&args[2..]),
+        Some("--help") | Some("-h") => println!("{}", usage_text()),
         Some("--version") | Some("-V") => println!("sense {VERSION}"),
-        _ => {
-            eprintln!(
-                "SENSE {VERSION} - Pure-Rust AI Agent Memory Engine\nUsage:\n  sense daemon [--state-dir DIR] [--http-addr HOST:PORT] [--api-key KEY] [--d-k 128|384] [--min-score F] [--encoder-mode onnx|byo] [--online-adapt]\n  sense mcp [--state-dir DIR] [--namespace NS] [--d-k 128|384] [--min-score F] [--encoder-mode onnx|byo]\n  sense hook session-start\n  sense compact\n  sense status [--state-dir DIR]"
-            );
+        Some(other) => {
+            eprintln!("sense: unknown command '{other}'\n{}", usage_text());
+            std::process::exit(2);
+        }
+        None => {
+            eprintln!("{}", usage_text());
             std::process::exit(2);
         }
     }
@@ -1128,6 +1239,6 @@ mod tests {
         let parsed = parse_json(TOOLS_LIST_JSON).unwrap();
         let tools = parsed.obj_get("tools").and_then(JsonVal::as_arr).unwrap();
         assert_eq!(tools.len(), 7);
-        assert_eq!(VERSION, "1.1.2");
+        assert_eq!(VERSION, "1.1.3");
     }
 }

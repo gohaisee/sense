@@ -94,6 +94,7 @@ export interface QueryHit {
   score: number;
   dense_score: number;
   lexical_score: number;
+  via_2hop?: boolean;
   refetched: boolean;
   refetch_cost: number;
   source_ref: string;
