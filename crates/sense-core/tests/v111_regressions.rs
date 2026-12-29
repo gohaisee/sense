@@ -588,3 +588,471 @@ fn test_v112_explicit_irreversible_never_evicted_on_free_budget_while_cheap_nois
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v113_p0_8_irreversible_survives_cheap_and_tool_flood_under_8kb() {
+    let dir = tmp_dir("p0_8_flood");
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 8192,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, None).unwrap();
+
+    // Case A: 10 Irreversible + 40 Cheap noise in 8 KB -> 10/10 Irreversible survive!
+    for i in 0..10usize {
+        let out = mgr
+            .write(
+                Some("ns_a"),
+                format!("irrev_a_{i:02}"),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &unit_vec(128, 10 + i),
+                None,
+                None,
+                format!("Critical invariant A{i}: never drop audit table row_{i}."),
+                "policy://a".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.decision, WriteDecision::Lock);
+    }
+    for i in 0..40usize {
+        let lam = 0.05 + (i % 4) as f32 * 0.01;
+        let _ = mgr
+            .write(
+                Some("ns_a"),
+                format!("cheap_a_{i:02}"),
+                SourceType::Cheap,
+                lam,
+                &unit_vec(128, 100 + i),
+                None,
+                None,
+                format!("DEBUG transient request log seq={i} latency=12ms"),
+                format!("log://a_{i}"),
+                false,
+                None,
+            )
+            .unwrap();
+    }
+    for i in 0..10usize {
+        let fid = format!("irrev_a_{i:02}");
+        let (hits, _) = mgr
+            .query_one(
+                "ns_a",
+                &unit_vec(128, 10 + i),
+                &format!("row_{i}"),
+                5,
+                true,
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_id == fid && h.mode == "LOCK"),
+            "Irreversible fact {fid} was evicted by Cheap noise!"
+        );
+    }
+
+    // Case B: 8 Irreversible + 100 Tool (lam=0.45) + 100 Cheap (lam=0.08) in 8 KB -> 8/8 survive!
+    for i in 0..8usize {
+        let out = mgr
+            .write(
+                Some("ns_b"),
+                format!("irrev_b_{i:02}"),
+                SourceType::Irreversible,
+                f32::INFINITY,
+                &unit_vec(128, 500 + i),
+                None,
+                None,
+                format!("Permanent rule B{i}: settlement token KEY_B_{i:02} required."),
+                "policy://b".into(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.decision, WriteDecision::Lock);
+    }
+    for i in 0..100usize {
+        let _ = mgr
+            .write(
+                Some("ns_b"),
+                format!("tool_b_{i:03}"),
+                SourceType::Tool,
+                0.45,
+                &unit_vec(128, 600 + i),
+                None,
+                None,
+                format!("Tool API output batch={i} status=ok items=42"),
+                format!("tool://b_{i}"),
+                false,
+                None,
+            )
+            .unwrap();
+        let _ = mgr
+            .write(
+                Some("ns_b"),
+                format!("cheap_b_{i:03}"),
+                SourceType::Cheap,
+                0.08,
+                &unit_vec(128, 800 + i),
+                None,
+                None,
+                format!("TRACE poll tick={i} queue_depth=0"),
+                format!("log://b_{i}"),
+                false,
+                None,
+            )
+            .unwrap();
+    }
+    for i in 0..8usize {
+        let fid = format!("irrev_b_{i:02}");
+        let (hits, _) = mgr
+            .query_one(
+                "ns_b",
+                &unit_vec(128, 500 + i),
+                &format!("KEY_B_{i:02}"),
+                5,
+                true,
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.fact_id == fid && h.mode == "LOCK"),
+            "Irreversible fact {fid} was evicted by 100 Tool + 100 Cheap flood!"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v113_p1_9_two_hop_survives_min_score_while_unrelated_abstains() {
+    let dir = tmp_dir("p1_9_2hop_min_score");
+    let cfg = TenantManagerConfig {
+        state_dir: dir.clone(),
+        budget_bytes: 16384,
+        d_k: 128,
+        max_hot_namespaces: 4,
+        sync_wal_on_write: false,
+        online: OnlineConfig::default(),
+        ..TenantManagerConfig::default()
+    };
+    let mgr = TenantManager::open(cfg, None).unwrap();
+
+    let mut e0 = vec![0.0f32; 128];
+    e0[0] = 1.0;
+    let mut e1 = vec![0.0f32; 128];
+    e1[1] = 1.0;
+
+    mgr.write(
+        Some("g_ns"),
+        "hop1".into(),
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &e0,
+        None,
+        None,
+        "Service svc-orders publishes checkout jobs to queue rmq_settle_v4.".into(),
+        "doc://hop1".into(),
+        false,
+        None,
+    )
+    .unwrap();
+    mgr.write(
+        Some("g_ns"),
+        "hop2".into(),
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &e1,
+        None,
+        None,
+        "Queue rmq_settle_v4 retries SQLSTATE 40001 with exponential backoff.".into(),
+        "doc://hop2".into(),
+        false,
+        None,
+    )
+    .unwrap();
+    for i in 0..8usize {
+        let mut ei = vec![0.0f32; 128];
+        ei[i + 2] = 1.0;
+        mgr.write(
+            Some("g_ns"),
+            format!("dist_{i}"),
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &ei,
+            None,
+            None,
+            format!("Unrelated telemetry rule number {i} for metrics dashboard."),
+            "doc://dist".into(),
+            false,
+            None,
+        )
+        .unwrap();
+    }
+
+    // Query with min_score = 0.25: hop1 passes directly (dense ~1.0), hop2 passes via_2hop!
+    let (hits, _) = mgr
+        .query_one(
+            "g_ns",
+            &e0,
+            "What retry policy applies to svc-orders?",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.25),
+        )
+        .unwrap();
+    let h1 = hits.iter().find(|h| h.fact_id == "hop1");
+    let h2 = hits.iter().find(|h| h.fact_id == "hop2");
+    assert!(
+        h1.is_some_and(|h| !h.via_2hop),
+        "expected direct hop1 with via_2hop=false, got {hits:?}"
+    );
+    assert!(
+        h2.is_some_and(|h| h.via_2hop),
+        "expected 2-hop bridge hop2 with via_2hop=true to survive min_score=0.25, got {hits:?}"
+    );
+
+    // Unrelated Russian query with orthogonal vector must still ABSTAIN cleanly!
+    let mut e20 = vec![0.0f32; 128];
+    e20[20] = 1.0;
+    let (abstain_hits, _) = mgr
+        .query_one(
+            "g_ns",
+            &e20,
+            "Как приготовить классический красный борщ?",
+            5,
+            true,
+            None,
+            false,
+            true,
+            Some(0.25),
+        )
+        .unwrap();
+    assert!(
+        abstain_hits.is_empty(),
+        "expected ABSTAIN on unrelated question, got {abstain_hits:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v113_p2_10_twin_rules_zero_false_supersede_in_engine_and_compactor() {
+    use sense_core::compactor::{CompactConfig, CompactTurn, TurnKind, TurnRole, sense_compact};
+
+    let twin_pairs: [(&str, &str); 8] = [
+        (
+            "RULE 01: Plan 'plus' costs 49000 RUB per year.",
+            "UPDATE RULE 02: Plan 'family' costs 79000 RUB per year.",
+        ),
+        (
+            "Tier 'free' allows 100 requests per minute.",
+            "Updated tier 'pro' allows 5000 requests per minute.",
+        ),
+        (
+            "Service auth-svc listens on port 8081.",
+            "Changed service billing-svc listens on port 8082.",
+        ),
+        (
+            "Topic payments_v1 uses 12 partitions.",
+            "Now topic refunds_v1 uses 6 partitions.",
+        ),
+        (
+            "Cluster prod-ru uses replica count 3.",
+            "Updated cluster prod-kz uses replica count 2.",
+        ),
+        (
+            "Key otp_code expires after 300 seconds.",
+            "Instead key session_token expires after 86400 seconds.",
+        ),
+        (
+            "Code ERR_NO_HEADER maps to HTTP 400.",
+            "Updated code ERR_TOKEN_EXP maps to HTTP 401.",
+        ),
+        (
+            "Bucket media-avatars retention is 30 days.",
+            "New bucket media-exports retention is 7 days.",
+        ),
+    ];
+
+    let mut eng = SenseCoreEngine::new(
+        SenseConfig {
+            budget_bytes: 16384,
+            d_k: 128,
+            ..SenseConfig::default()
+        },
+        None,
+    );
+    let shared_vec = unit_vec(128, 77);
+    let zero_ctrl = [0.0f32; 76];
+
+    // 1. Engine write_bitemporal(auto_supersede=true): 0/8 false positives!
+    for (idx, (old_txt, new_txt)) in twin_pairs.iter().enumerate() {
+        let step_a = (idx as u64) * 2 + 1;
+        let step_b = step_a + 1;
+        let _ = eng.write_bitemporal(
+            format!("twin_a_{idx}"),
+            step_a,
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &shared_vec,
+            &zero_ctrl,
+            (*old_txt).to_string(),
+            format!("ref://twin_a_{idx}"),
+            true,
+            None,
+        );
+        let (_, _, sup_ids, _) = eng.write_bitemporal(
+            format!("twin_b_{idx}"),
+            step_b,
+            SourceType::Irreversible,
+            f32::INFINITY,
+            &shared_vec,
+            &zero_ctrl,
+            (*new_txt).to_string(),
+            format!("ref://twin_b_{idx}"),
+            true,
+            None,
+        );
+        assert!(
+            sup_ids.is_empty(),
+            "twin pair #{idx} falsely superseded in engine: {sup_ids:?} | old={old_txt} | new={new_txt}"
+        );
+    }
+
+    // 2. Compactor sense_compact(enable_change_guard=true): 0/8 false positives!
+    for (idx, (old_txt, new_txt)) in twin_pairs.iter().enumerate() {
+        let turns = vec![
+            CompactTurn {
+                turn_id: format!("t_old_{idx}"),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: (*old_txt).to_string(),
+                token_count: 16,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+            CompactTurn {
+                turn_id: format!("t_new_{idx}"),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: (*new_txt).to_string(),
+                token_count: 16,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+        ];
+        let res = sense_compact(
+            &turns,
+            CompactConfig {
+                target_token_budget: 512,
+                keep_recent_turns: 1,
+                enable_change_guard: true,
+                enable_pointerize: true,
+            },
+            None,
+        );
+        assert_eq!(
+            res.superseded_count, 0,
+            "twin pair #{idx} falsely superseded in compactor: old={old_txt} | new={new_txt}"
+        );
+    }
+
+    // 3. True update on the SAME entity ('plus' 49000 -> 59000) MUST supersede 100%!
+    let real_old = "RULE 01: Plan 'plus' costs 49000 RUB per year.";
+    let real_new = "UPDATE RULE 01: Plan 'plus' costs 59000 RUB per year.";
+    let mut eng_real = SenseCoreEngine::new(
+        SenseConfig {
+            budget_bytes: 16384,
+            d_k: 128,
+            ..SenseConfig::default()
+        },
+        None,
+    );
+    let _ = eng_real.write_bitemporal(
+        "r_plus_old".into(),
+        1,
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &shared_vec,
+        &zero_ctrl,
+        real_old.to_string(),
+        "ref://plus1".into(),
+        true,
+        None,
+    );
+    let (_, _, real_sup, _) = eng_real.write_bitemporal(
+        "r_plus_new".into(),
+        2,
+        SourceType::Irreversible,
+        f32::INFINITY,
+        &shared_vec,
+        &zero_ctrl,
+        real_new.to_string(),
+        "ref://plus2".into(),
+        true,
+        None,
+    );
+    assert_eq!(
+        real_sup,
+        vec!["r_plus_old".to_string()],
+        "real update of same entity 'plus' must supersede old fact"
+    );
+
+    let real_compact = sense_compact(
+        &[
+            CompactTurn {
+                turn_id: "c1".into(),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: real_old.to_string(),
+                token_count: 16,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+            CompactTurn {
+                turn_id: "c2".into(),
+                role: TurnRole::User,
+                kind: TurnKind::Constraint,
+                text: real_new.to_string(),
+                token_count: 16,
+                source_ref: String::new(),
+                lam: f32::INFINITY,
+                key_vec: Vec::new(),
+                ctrl_features: Vec::new(),
+            },
+        ],
+        CompactConfig {
+            target_token_budget: 512,
+            keep_recent_turns: 1,
+            enable_change_guard: true,
+            enable_pointerize: true,
+        },
+        None,
+    );
+    assert_eq!(
+        real_compact.superseded_count, 1,
+        "real update of same entity 'plus' must supersede in compactor"
+    );
+}

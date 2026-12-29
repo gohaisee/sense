@@ -190,6 +190,7 @@ pub struct ResolvedHit {
     pub score: f32,
     pub dense_score: f32,
     pub lexical_score: f32,
+    pub via_2hop: bool,
     pub refetched: bool,
     pub refetch_cost: f32,
     pub source_ref: String,
@@ -1012,6 +1013,20 @@ impl TenantManager {
             return Ok((Vec::new(), q_us));
         }
 
+        // Check 1-hop direct hits against `min_score`: if NO direct hit passes, abstain cleanly
+        // (2-hop bridges must never invent answers for irrelevant queries); if >= 1 direct hit
+        // passes, preserve 2-hop hits expanded from passing anchors.
+        if let Some(ms) = min_score
+            && ms.is_finite()
+        {
+            let has_passing_direct = raw_hits
+                .iter()
+                .any(|h| !h.via_2hop && (h.dense_score >= ms || h.lexical_score >= 4.0));
+            if !has_passing_direct {
+                return Ok((Vec::new(), q_us));
+            }
+        }
+
         let mut resolved = Vec::with_capacity(raw_hits.len());
         let mut ptr_refetches = 0u64;
         let mut ptr_cost = 0.0f64;
@@ -1023,6 +1038,7 @@ impl TenantManager {
         for (h, eng_tags) in raw_hits.into_iter().zip(hit_tags) {
             if let Some(ms) = min_score
                 && ms.is_finite()
+                && !h.via_2hop
                 && h.dense_score < ms
                 && h.lexical_score < 4.0
             {
@@ -1042,6 +1058,7 @@ impl TenantManager {
                     score: h.score,
                     dense_score: h.dense_score,
                     lexical_score: h.lexical_score,
+                    via_2hop: h.via_2hop,
                     refetched: false,
                     refetch_cost: 0.0,
                     source_ref: h.source_ref,
@@ -1063,6 +1080,7 @@ impl TenantManager {
                     score: h.score,
                     dense_score: h.dense_score,
                     lexical_score: h.lexical_score,
+                    via_2hop: h.via_2hop,
                     refetched: true,
                     refetch_cost: lam_c,
                     source_ref: h.source_ref,

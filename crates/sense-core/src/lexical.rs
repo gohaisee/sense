@@ -471,19 +471,42 @@ fn extract_named_entities_and_nums(text: &str) -> (Vec<u32>, Vec<u32>) {
     let mut ents = Vec::with_capacity(16);
     let mut nums = Vec::with_capacity(8);
 
-    // 1. Backticked identifiers (e.g. `places`, `calls`, `purged_at`)
-    let mut rest = text;
-    while let Some(s) = rest.find('`') {
-        let after = &rest[s + 1..];
-        if let Some(e) = after.find('`') {
-            let inner = after[..e].trim();
-            if inner.chars().count() >= 2 {
-                let lc = inner.to_lowercase();
-                ents.push(fnv1a_32(lc.as_bytes()));
+    // 1. Quoted identifiers: backticks (`places`, `purged_at`), single quotes ('plus', 'family'),
+    // and double quotes ("USD", "pro") with 2..=32 non-whitespace chars (avoiding apostrophes).
+    for quote in ['`', '\'', '"'] {
+        let mut rest = text;
+        let mut prev_alnum = false;
+        while let Some(s) = rest.find(quote) {
+            let prefix = &rest[..s];
+            let preceded_by_alnum = prefix
+                .chars()
+                .next_back()
+                .map_or(prev_alnum, char::is_alphanumeric);
+            let after = &rest[s + quote.len_utf8()..];
+            if quote == '\'' && preceded_by_alnum {
+                rest = after;
+                prev_alnum = false;
+                continue;
             }
-            rest = &after[e + 1..];
-        } else {
-            break;
+            if let Some(e) = after.find(quote) {
+                let inner = after[..e].trim();
+                let tail = &after[e + quote.len_utf8()..];
+                let followed_by_alnum = tail.chars().next().is_some_and(char::is_alphanumeric);
+                let char_cnt = inner.chars().count();
+                let valid_span = (2..=32).contains(&char_cnt)
+                    && !inner.chars().any(char::is_whitespace)
+                    && !(quote == '\'' && followed_by_alnum);
+                if valid_span {
+                    let lc = inner.to_lowercase();
+                    if !is_stopword(&lc) {
+                        ents.push(fnv1a_32(lc.as_bytes()));
+                    }
+                }
+                rest = tail;
+                prev_alnum = false;
+            } else {
+                break;
+            }
         }
     }
 
@@ -554,7 +577,7 @@ pub fn check_zero_llm_supersede(old_text: &str, new_text: &str, cos: f32) -> Sup
         }
         let has_excl_old = e_old.len() > shared;
         let has_excl_new = e_new.len() > shared;
-        if has_excl_old && has_excl_new && !upd_mark {
+        if has_excl_old && has_excl_new {
             return SupersedeRelation::Distinct;
         }
     }

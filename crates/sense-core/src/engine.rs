@@ -160,6 +160,7 @@ pub struct QueryHit {
     pub score: f32,
     pub dense_score: f32,
     pub lexical_score: f32,
+    pub via_2hop: bool,
     pub lam: f32,
     pub source_type: SourceType,
     pub payload: Option<String>,
@@ -712,6 +713,17 @@ impl SenseCoreEngine {
     }
 
     #[inline]
+    fn recoverability_tier(src: SourceType, lam: f32) -> u8 {
+        if src == SourceType::Irreversible || !lam.is_finite() || lam >= 1.0 {
+            2
+        } else if src == SourceType::Cheap || (lam.is_finite() && lam <= 0.15) {
+            0
+        } else {
+            1
+        }
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn density_formula(
         &self,
@@ -723,13 +735,21 @@ impl SenseCoreEngine {
         last_used: u64,
         l_base: f64,
     ) -> f64 {
+        let tier = Self::recoverability_tier(src, lam);
+        let is_irrev = tier == 2;
+        let is_cheap = tier == 0;
         let mut p_eff = (p_reuse as f64) * (1.0 + 0.5 * ((freq.saturating_sub(1)) as f64));
         let g = &self.config.gate;
         if g.age_decay_strength > 0.0 {
             let age = self.cur_step.saturating_sub(last_used) as f64;
             let win = ((g.age_window_mult * self.cap_lock) as f64).max(20.0);
             let decay = (-age / win).exp();
-            let s = g.age_decay_strength as f64;
+            // Soft decay floor (>= 0.45) for Irreversible invariants so age never burns them below Cheap noise.
+            let s = if is_irrev {
+                (g.age_decay_strength as f64).min(0.55)
+            } else {
+                g.age_decay_strength as f64
+            };
             p_eff *= (1.0 - s) + s * decay;
         }
         match mode {
@@ -738,11 +758,16 @@ impl SenseCoreEngine {
                 l_base + (p_eff * gain) / (self.ptr_bytes as f64)
             }
             SlotMode::Lock => {
-                if src == SourceType::Irreversible || !lam.is_finite() || lam >= 1.0 {
-                    let iw_eff = 1.0 + ((self.config.irrev_weight - 1.0) as f64) * (self.cur_pressure.max(0.35) as f64);
+                if is_irrev {
+                    let iw_eff = (self.config.irrev_weight as f64).max(3.0);
                     l_base + (p_eff * iw_eff) / (self.lock_bytes as f64)
+                } else if is_cheap {
+                    // Always scale Cheap LOCK density by lambda so cheap logs never outrank Irreversible slots.
+                    let lam_scale = if lam.is_finite() { (lam as f64).max(0.01) } else { 0.08 };
+                    l_base + (p_eff * lam_scale) / (self.lock_bytes as f64)
                 } else if self.cur_pressure < g.ptr_pressure_thresh {
-                    l_base + p_eff / (self.lock_bytes as f64)
+                    let lam_scale = if lam.is_finite() { (lam as f64).clamp(0.15, 0.99) } else { 0.45 };
+                    l_base + (p_eff * lam_scale) / (self.lock_bytes as f64)
                 } else {
                     let diff = self.lock_bytes.saturating_sub(self.ptr_bytes).max(1) as f64;
                     l_base + (p_eff * (lam as f64)) / diff
@@ -781,6 +806,12 @@ impl SenseCoreEngine {
     fn choose_initial_mode(&self, src: SourceType, lam: f32) -> SlotMode {
         if src == SourceType::Irreversible || !lam.is_finite() || lam >= 1.0 {
             return SlotMode::Lock;
+        }
+        if (src == SourceType::Cheap || lam <= 0.15)
+            && self.used_bytes.saturating_add(self.lock_bytes) > self.config.budget_bytes
+            && self.ptr_used_bytes.saturating_add(self.ptr_bytes) <= self.ptr_cap_bytes_for(0.75)
+        {
+            return SlotMode::Ptr;
         }
         if self.cur_pressure < self.config.gate.ptr_pressure_thresh {
             return SlotMode::Lock;
@@ -1007,14 +1038,24 @@ impl SenseCoreEngine {
         (dec, score, superseded, contradictions)
     }
 
-    fn free_space(&mut self, need: usize, cand_dens: f64) -> bool {
+    fn free_space(&mut self, need: usize, cand_dens: f64, cand_src: SourceType, cand_lam: f32) -> bool {
+        let cand_is_irrev = Self::recoverability_tier(cand_src, cand_lam) == 2;
         // Tie-break identical densities deterministically by oldest insertion step (matching Python dict order!)
+        // Enforce recoverability economy: recoverable candidates (`Cheap` / `Tool`) NEVER evict
+        // `Irreversible` slots, and `Irreversible` candidates always evict/downgrade recoverable slots first.
+        // Within recoverable slots, density (`value / bytes`) naturally downgrades `Cheap LOCK` and
+        // `Tool LOCK` before ever touching high-density 40B Elastic PTR slots.
         while self.used_bytes + need > self.config.budget_bytes && !self.index.is_empty() {
             let mut best_ref: Option<SlotRef> = None;
+            let mut best_is_irrev = true;
             let mut min_d = f64::INFINITY;
             let mut best_step = u64::MAX;
 
             for i in 0..self.locks.len() {
+                let is_irrev = Self::recoverability_tier(self.locks.srcs[i], self.locks.lams[i]) == 2;
+                if is_irrev && !cand_is_irrev {
+                    continue;
+                }
                 let d = self.density_formula(
                     SlotMode::Lock,
                     self.locks.srcs[i],
@@ -1025,13 +1066,20 @@ impl SenseCoreEngine {
                     self.locks.l_bases[i],
                 );
                 let st = self.locks.steps[i];
-                if d < min_d || (d == min_d && st < best_step) {
+                if (!is_irrev && best_is_irrev)
+                    || (is_irrev == best_is_irrev && (d < min_d || (d == min_d && st < best_step)))
+                {
+                    best_is_irrev = is_irrev;
                     min_d = d;
                     best_step = st;
                     best_ref = Some(SlotRef { mode: SlotMode::Lock, idx: i });
                 }
             }
             for i in 0..self.ptrs.len() {
+                let is_irrev = Self::recoverability_tier(self.ptrs.srcs[i], self.ptrs.lams[i]) == 2;
+                if is_irrev && !cand_is_irrev {
+                    continue;
+                }
                 let d = self.density_formula(
                     SlotMode::Ptr,
                     self.ptrs.srcs[i],
@@ -1042,18 +1090,21 @@ impl SenseCoreEngine {
                     self.ptrs.l_bases[i],
                 );
                 let st = self.ptrs.steps[i];
-                if d < min_d || (d == min_d && st < best_step) {
+                if (!is_irrev && best_is_irrev)
+                    || (is_irrev == best_is_irrev && (d < min_d || (d == min_d && st < best_step)))
+                {
+                    best_is_irrev = is_irrev;
                     min_d = d;
                     best_step = st;
                     best_ref = Some(SlotRef { mode: SlotMode::Ptr, idx: i });
                 }
             }
 
-            let Some(victim) = best_ref else { break };
-            if min_d > cand_dens * 1.02 {
+            let Some(victim) = best_ref else { return false };
+            if best_is_irrev == cand_is_irrev && min_d > cand_dens * 1.02 {
                 return false;
             }
-            if min_d > self.aging_l {
+            if best_is_irrev == cand_is_irrev && min_d > self.aging_l {
                 self.aging_l = min_d;
             }
 
@@ -1199,9 +1250,15 @@ impl SenseCoreEngine {
             SlotMode::Ptr => self.ptr_bytes,
         };
         let init_l_base = self.aging_l;
-        let cand_dens = self.density_formula(init_mode, source_type, lam, p_reuse, 1, step, init_l_base);
+        // Floor stored `p_reuse` for explicit Irreversible rules so OOD text is not evicted first.
+        let stored_p = if source_type == SourceType::Irreversible {
+            p_reuse.max(0.50)
+        } else {
+            p_reuse
+        };
+        let cand_dens = self.density_formula(init_mode, source_type, lam, stored_p, 1, step, init_l_base);
 
-        if self.free_space(need, cand_dens) {
+        if self.free_space(need, cand_dens, source_type, lam) {
             match init_mode {
                 SlotMode::Lock => {
                     let mut k_i8 = [0i8; 512];
@@ -1214,7 +1271,7 @@ impl SenseCoreEngine {
                         1,
                         source_type,
                         lam,
-                        p_reuse,
+                        stored_p,
                         init_l_base,
                         payload.clone(),
                         source_ref,
@@ -1240,7 +1297,7 @@ impl SenseCoreEngine {
                         1,
                         source_type,
                         lam,
-                        p_reuse,
+                        stored_p,
                         init_l_base,
                         source_ref,
                     );
@@ -1263,8 +1320,8 @@ impl SenseCoreEngine {
             && !is_irrev
             && (self.ptr_used_bytes + self.ptr_bytes <= self.ptr_cap_bytes_for(p_reuse))
         {
-            let ptr_dens = self.density_formula(SlotMode::Ptr, source_type, lam, p_reuse, 1, step, init_l_base);
-            if self.free_space(self.ptr_bytes, ptr_dens) {
+            let ptr_dens = self.density_formula(SlotMode::Ptr, source_type, lam, stored_p, 1, step, init_l_base);
+            if self.free_space(self.ptr_bytes, ptr_dens, source_type, lam) {
                 let mut k_u8 = [0u8; 128];
                 encode_ptr_key(key_vec, self.config.codec, &mut k_u8[..self.ptr_key_bytes]);
                 let idx = self.ptrs.push(
@@ -1508,6 +1565,7 @@ impl SenseCoreEngine {
                             score: unified_sc,
                             dense_score: actual_dense,
                             lexical_score: l_sc,
+                            via_2hop: false,
                             lam: 0.0,
                             source_type: self.locks.srcs[sr.idx],
                             payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1548,6 +1606,7 @@ impl SenseCoreEngine {
                                 score: unified_sc,
                                 dense_score: actual_dense,
                                 lexical_score: l_sc,
+                                via_2hop: false,
                                 lam: slot_lam,
                                 source_type: self.ptrs.srcs[sr.idx],
                                 payload: None,
@@ -1636,6 +1695,7 @@ impl SenseCoreEngine {
                         score: sc,
                         dense_score: sc,
                         lexical_score: 0.0,
+                        via_2hop: false,
                         lam: 0.0,
                         source_type: self.locks.srcs[sr.idx],
                         payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1657,6 +1717,7 @@ impl SenseCoreEngine {
                         score: sc,
                         dense_score: sc,
                         lexical_score: 0.0,
+                        via_2hop: false,
                         lam: if lam.is_finite() { lam } else { 0.0 },
                         source_type: self.ptrs.srcs[sr.idx],
                         payload: None,
@@ -1764,6 +1825,7 @@ impl SenseCoreEngine {
                         score: bridge_score,
                         dense_score: d_sc,
                         lexical_score: 0.0,
+                        via_2hop: true,
                         lam: 0.0,
                         source_type: self.locks.srcs[sr.idx],
                         payload: Some(self.locks.payloads[sr.idx].clone()),
@@ -1792,6 +1854,7 @@ impl SenseCoreEngine {
                             score: bridge_score,
                             dense_score: d_sc,
                             lexical_score: 0.0,
+                            via_2hop: true,
                             lam: slot_lam,
                             source_type: self.ptrs.srcs[sr.idx],
                             payload: None,
@@ -1958,6 +2021,7 @@ impl SenseCoreEngine {
                 score: sc,
                 dense_score: sc,
                 lexical_score: 0.0,
+                via_2hop: false,
                 lam: 0.0,
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -1985,6 +2049,7 @@ impl SenseCoreEngine {
                     score: sc,
                     dense_score: sc,
                     lexical_score: 0.0,
+                    via_2hop: false,
                     lam: slot_lam,
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
@@ -2034,6 +2099,7 @@ impl SenseCoreEngine {
                 score: self.locks.p_reuses[idx],
                 dense_score: self.locks.p_reuses[idx],
                 lexical_score: 0.0,
+                via_2hop: false,
                 lam: self.locks.lams[idx],
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -2085,6 +2151,7 @@ impl SenseCoreEngine {
                 score: sc,
                 dense_score: sc,
                 lexical_score: 0.0,
+                via_2hop: false,
                 lam: 0.0,
                 source_type: self.locks.srcs[idx],
                 payload: Some(self.locks.payloads[idx].clone()),
@@ -2108,6 +2175,7 @@ impl SenseCoreEngine {
                     score: sc,
                     dense_score: sc,
                     lexical_score: 0.0,
+                    via_2hop: false,
                     lam: slot_lam,
                     source_type: self.ptrs.srcs[idx],
                     payload: None,
