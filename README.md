@@ -1,6 +1,6 @@
 # sense
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25616830.svg)](https://doi.org/10.5281/zenodo.25616830)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25616829.svg)](https://doi.org/10.5281/zenodo.25616829)
 
 CPU-native bounded memory engine for AI agents. Single ~1.4 MB Pure-Rust binary (`sense`), zero external Cargo dependencies, zero Python in production, and zero GPU requirements.
 
@@ -229,7 +229,7 @@ await client.delete("user_42", "rule_1");
 
 ## Paper and citation
 
-Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.5281/zenodo.25616830](https://doi.org/10.5281/zenodo.25616830).
+Preprint PDF and full evaluation details are archived on Zenodo (latest version: [doi.org/10.5281/zenodo.25616829](https://doi.org/10.5281/zenodo.25616829), v1.1.5: [doi.org/10.5281/zenodo.25789389](https://doi.org/10.5281/zenodo.25789389)).
 
 ```bibtex
 @misc{bondarev2026sense,
@@ -239,8 +239,8 @@ Preprint PDF and full evaluation details are archived on Zenodo: [doi.org/10.528
   month     = dec,
   publisher = {Zenodo},
   version   = {1.1.5},
-  doi       = {10.5281/zenodo.25616830},
-  url       = {https://doi.org/10.5281/zenodo.25616830}
+  doi       = {10.5281/zenodo.25789389},
+  url       = {https://doi.org/10.5281/zenodo.25789389}
 }
 ```
 

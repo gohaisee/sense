@@ -3,8 +3,8 @@ message: "If you use SENSE in research or engineering benchmarks, please cite it
 type: software
 title: "SENSE: Recoverability-Aware Three-Mode Bounded Memory with 1.58-Bit Ternary Control on CPU"
 version: 1.1.5
-date-released: 2026-12-25
-doi: 10.5281/zenodo.25616830
+date-released: 2026-12-30
+doi: 10.5281/zenodo.25789389
 url: "https://github.com/gohaisee/sense"
 repository-code: "https://github.com/gohaisee/sense"
 license: MIT

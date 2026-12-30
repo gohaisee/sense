@@ -1555,14 +1555,14 @@ fn test_v115_fix4_small_corpus_exact_code_survives_min_score() {
         e0[0] = 1.0;
         mgr.write(
             Some("sc"),
-            "airate_rule".into(),
+            "tariff_rule".into(),
             SourceType::Irreversible,
             f32::INFINITY,
             &e0,
             None,
             None,
-            "Тарифный код AIRATE-9378 активирует приоритетную маршрутизацию.".into(),
-            "doc://airate".into(),
+            "Тарифный код RATE-9378 активирует приоритетную маршрутизацию.".into(),
+            "doc://tariff".into(),
             false,
             None,
         )
@@ -1587,14 +1587,14 @@ fn test_v115_fix4_small_corpus_exact_code_survives_min_score() {
             .unwrap();
         }
 
-        // Zero vector (or orthogonal vector) + min_score=0.40: exact code AIRATE-9378 MUST be found!
+        // Zero vector (or orthogonal vector) + min_score=0.40: exact code RATE-9378 MUST be found!
         let zero_vec = vec![0.0f32; 128];
         let (hits, _) = mgr
-            .query_one("sc", &zero_vec, "AIRATE-9378", 5, true, None, false, false, Some(0.40))
+            .query_one("sc", &zero_vec, "RATE-9378", 5, true, None, false, false, Some(0.40))
             .unwrap();
         assert!(
-            hits.iter().any(|h| h.fact_id == "airate_rule"),
-            "n_docs={n_docs}: exact code AIRATE-9378 lost under min_score=0.40! hits={hits:?}"
+            hits.iter().any(|h| h.fact_id == "tariff_rule"),
+            "n_docs={n_docs}: exact code RATE-9378 lost under min_score=0.40! hits={hits:?}"
         );
 
         // Unrelated query with zero vector + min_score=0.40 MUST ABSTAIN!
